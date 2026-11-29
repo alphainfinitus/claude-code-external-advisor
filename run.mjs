@@ -1328,7 +1328,11 @@ function prepareScratch() {
 const WRAP_UP =
   'Your investigation budget for this run is used up. Do not call any more tools. Answer now from what you have already read, in exactly the output format the packet asked for. Say plainly what you did not get to check.';
 
-/** The budget note appended to every packet. Advisory on its own; the watchdog enforces it. */
+/**
+ * The budget note appended to every packet. It states the hard stop and nothing else: a version
+ * that also asked for ranged reads and an early finish halved what the model read and caught the
+ * known bug in 1 of 3 runs, against 3 of 3 without it (2026-11-29, gemini-4-carbon-medium).
+ */
 function budgetNote(maxModelCalls) {
   return [
     '',
@@ -1336,11 +1340,8 @@ function budgetNote(maxModelCalls) {
     '',
     '## Budget for this run',
     '',
-    `This run is stopped after ${maxModelCalls} rounds of tool use. That is a ceiling, not a target: most`,
-    'answers need far fewer, and every round re-sends everything read so far. Stop as soon as another read',
-    'would not change your conclusion. A round is one turn in which you call one or more tools, so put',
-    'independent reads in the same round. Search before you read, and read in line ranges of at most 150',
-    'lines rather than whole files.',
+    `This run is stopped after ${maxModelCalls} rounds of tool use, and you are then asked for your answer.`,
+    'A round is one turn in which you call one or more tools, so put independent reads in the same round.',
     '',
   ].join('\n');
 }
