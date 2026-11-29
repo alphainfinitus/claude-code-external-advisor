@@ -55,8 +55,10 @@ sit at the root, and the marketplace entry is `"source": "./"`, so everything tr
 copied into a user's plugin cache on install. The plugin name must stay `external-advisor`,
 matching the `name:` in `SKILL.md`'s frontmatter: when they match the short `/external-advisor`
 command resolves, and when they differ only `/external-advisor:external-advisor` does. Validate
-with `claude plugin validate . --strict` — the directory, not `.claude-plugin/plugin.json`, which
-raises a warning for this repo's own `CLAUDE.md`.
+with `claude plugin validate . --strict`. This file lives in `.claude/` rather than the repo root
+because the validator warns about a `CLAUDE.md` at the plugin root (it isn't loaded as plugin
+context), and `--strict` fails on that warning. Claude Code still loads `.claude/CLAUDE.md` as
+project instructions.
 
 **`invoke()` is the shared core.** Every model-facing verb goes through it: write `packet.md` into
 a fresh run directory, fingerprint the tree, spawn the provider with a one-line prompt pointing at
