@@ -488,7 +488,7 @@ be edited further without its status line moving. Git-ignored files are out of s
 guard, untracked-only reviews, run-history isolation, both PR base-ref failures, config resolution,
 all three providers end to end, the research verb's argument rules and scratch cleanup, the
 model-call budget, its salvage turn and its usage, and the isolated provider home.
-83 tests. The suite stubs `gh`, `cursor-agent`, `agy` and `codex` on PATH, so it needs
+87 tests. The suite stubs `gh`, `cursor-agent`, `agy` and `codex` on PATH, so it needs
 no network and no account with any vendor. Run it after a Cursor, Antigravity or Codex CLI upgrade,
 alongside re-checking what `--mode ask`, `--mode plan` and `-s read-only` actually block.
 

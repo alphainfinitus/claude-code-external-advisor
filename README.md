@@ -85,7 +85,7 @@ research what changed in the Antigravity CLI this month
 - The other model runs in its CLI's read-only mode. That is the vendor's own guard, not a security boundary.
 - The plugin checks your repo before and after each run. If any file changed, the run fails, even if you made the change.
 - Runs usually take 2 to 10 minutes.
-- Usage bills your own Cursor, Google or OpenAI account, and the cost is mostly the other agent's own back-and-forth: every model call re-sends everything it has read so far. On Cursor each run is capped at a number of model calls (12 for a review), then asked for its answer, and it runs without your Claude Code skills, hooks and user rules loaded. Antigravity and Codex have no cap yet.
+- Usage bills your own Cursor, Google or OpenAI account, and the cost is mostly the other agent's own back-and-forth: every model call re-sends everything it has read so far. On Cursor each run is capped at a number of model calls (12 for a review), then asked for its answer. On macOS it also runs without your Claude Code skills, hooks and user rules loaded, unless its isolated sign-in fails, in which case the run uses your normal setup and says so in `warnings`. Antigravity and Codex have no cap yet.
 
 ## License
 

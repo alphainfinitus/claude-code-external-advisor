@@ -549,7 +549,7 @@ function loadConfig() {
     models: { ...(user.models || {}) },
     // Merged per job, so a config that sets only `review` keeps the defaults for the rest.
     maxModelCalls:
-      user.maxModelCalls && typeof user.maxModelCalls === 'object'
+      user.maxModelCalls && typeof user.maxModelCalls === 'object' && !Array.isArray(user.maxModelCalls)
         ? { ...DEFAULT_CONFIG.maxModelCalls, ...user.maxModelCalls }
         : (user.maxModelCalls ?? DEFAULT_CONFIG.maxModelCalls),
   };
@@ -824,6 +824,9 @@ function runAgent(bin, argv, cwd, timeoutSeconds, opts = {}) {
     let pending = '';
     const modelCalls = new Set();
     const timers = [];
+    // Decoded by the stream, so a multibyte character split across two chunks stays whole.
+    child.stdout.setEncoding('utf8');
+    child.stderr.setEncoding('utf8');
     const stop = (reason) => {
       if (stoppedBy || timedOut) return;
       stoppedBy = reason;
@@ -1014,7 +1017,9 @@ function collectDiff(repo, base, maxBytes, baseLabel) {
   const label = base ? `${baseLabel || base}...HEAD (merge-base)` : 'uncommitted working tree (vs HEAD)';
   const excluded = generatedFiles(repo, range);
   // Pathspec magic, so the stat and the body agree on what was left out.
-  const spec = excluded.length ? ['--', '.', ...excluded.map((e) => `:(exclude,literal)${e.path}`)] : [];
+  const spec = excluded.length
+    ? ['--', '.', ...excluded.flatMap((e) => [e.path, ...e.also]).map((path) => `:(exclude,literal)${path}`)]
+    : [];
   const stat = git(repo, ['diff', '--stat', range, ...spec]);
   let diff = git(repo, ['diff', range, ...spec]);
   const untracked = base ? '' : git(repo, ['ls-files', '--others', '--exclude-standard']).trim();
@@ -1042,21 +1047,30 @@ const GENERATED_PATTERNS = [
 ];
 
 function generatedFiles(repo, range) {
-  const rows = git(repo, ['diff', '--numstat', '-z', range])
-    .split('\0')
-    .filter(Boolean)
-    .map((r) => r.split('\t'))
-    .filter((r) => r.length >= 3);
-  const paths = rows.map((r) => r[2]);
+  // `--numstat -z` writes `added TAB removed TAB path NUL`, except for a rename or copy, which is
+  // `added TAB removed TAB NUL old NUL new NUL`. Both endpoints are kept, so a renamed lockfile is
+  // excluded on both sides and named by its new path.
+  const fields = git(repo, ['diff', '--numstat', '-z', range]).split('\0');
+  const rows = [];
+  for (let i = 0; i < fields.length; i++) {
+    const parts = fields[i].split('\t');
+    if (parts.length < 3) continue;
+    const [added, removed, path] = parts;
+    if (path) rows.push({ added, removed, path, also: [] });
+    else {
+      const from = fields[++i];
+      const to = fields[++i];
+      if (to) rows.push({ added, removed, path: to, also: [from] });
+    }
+  }
+  const paths = rows.map((r) => r.path);
   const marked = new Set();
   if (paths.length) {
     // `check-attr -z` prints path NUL attr NUL value NUL, one triple per path.
     const out = git(repo, ['check-attr', '-z', 'linguist-generated', '--', ...paths]).split('\0');
     for (let i = 0; i + 2 < out.length; i += 3) if (out[i + 2] === 'set' || out[i + 2] === 'true') marked.add(out[i]);
   }
-  return rows
-    .filter((r) => marked.has(r[2]) || GENERATED_PATTERNS.some((re) => re.test(r[2])))
-    .map(([added, removed, path]) => ({ path, added, removed }));
+  return rows.filter((r) => marked.has(r.path) || GENERATED_PATTERNS.some((re) => re.test(r.path)));
 }
 
 /**
@@ -1457,8 +1471,9 @@ async function invoke({
   // An exit forced by our own SIGINT is not a CLI failure when the answer arrived first.
   const settled = (r) => (r.stoppedBy && answered(r) ? { ...r, code: 0 } : r);
   let salvage = null;
-  if (res.stoppedBy && res.sessionId && !answered(res)) {
-    const remaining = Math.max(1, timeoutSeconds - res.elapsedMs / 1000);
+  // A run that outlived the whole timeout (it ignored SIGINT until the hard kill) gets no wrap-up.
+  const remaining = timeoutSeconds - res.elapsedMs / 1000;
+  if (res.stoppedBy && res.sessionId && !answered(res) && remaining >= 1) {
     // Like the packet, the wrap-up goes in a file and only its path goes on the command line.
     const wrapPath = join(runDir, 'wrap-up.md');
     writeFileSync(wrapPath, `${WRAP_UP}\n`);

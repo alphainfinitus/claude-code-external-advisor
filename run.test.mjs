@@ -355,6 +355,31 @@ describe('review scope', () => {
     assert.match(packet, /No tracked changes/);
   });
 
+  it('leaves a renamed lockfile out of the diff too, and names it', () => {
+    // `--numstat -z` writes a rename as counts, an empty path, then old and new paths, and the
+    // parser kept only the empty one, so a renamed lockfile stayed in the diff unnamed.
+    const home = tmp('home');
+    writeConfig(home, CURSOR_MODELS);
+    const repo = initRepo(tmp('renamedlock'));
+    mkdirSync(join(repo, 'old'), { recursive: true });
+    // Large enough that one changed line still reads as a rename, which is when the record splits.
+    const lock = Array.from({ length: 40 }, (_, i) => `  "pkg-${i}": "1.0.${i}",`).join('\n');
+    commit(repo, 'old/package-lock.json', `{\n${lock}\n  "marker": "LOCKBODY"\n}\n`, 'init');
+    mkdirSync(join(repo, 'new'), { recursive: true });
+    git(repo, 'mv', 'old/package-lock.json', 'new/package-lock.json');
+    writeFileSync(join(repo, 'new', 'package-lock.json'), `{\n${lock}\n  "marker": "LOCKBODY2"\n}\n`);
+    writeFileSync(join(repo, 'src.js'), 'export const y = 2\n');
+    git(repo, 'add', '-A');
+    const bin = stubBin({ 'cursor-agent': AGENT_OK });
+
+    const out = runCli(['review', '--repo', repo], { home, bin });
+
+    assert.equal(out.ok, true, out.error);
+    const packet = readFileSync(out.packetPath, 'utf8');
+    assert.doesNotMatch(packet, /LOCKBODY/);
+    assert.match(packet, /new\/package-lock\.json/);
+  });
+
   it('leaves lockfiles and generated snapshots out of the diff, and names each one', () => {
     // A 102KB drizzle snapshot was 30% of one real packet; the reviewer then paged through it.
     const home = tmp('home');
@@ -1916,6 +1941,59 @@ describe('model-call budget', () => {
 
     assert.equal(out.ok, true, out.error);
     assert.doesNotMatch(readFileSync(out.packetPath, 'utf8'), /Budget for this run/);
+  });
+
+  it('refuses a model-call budget given as a list', () => {
+    // An array is an object to typeof, so it was merged into the defaults and accepted.
+    const home = tmp('home');
+    writeConfig(home, { ...CURSOR_MODELS, maxModelCalls: [] });
+    const bin = stubBin({ 'cursor-agent': cursorStreamStub() });
+
+    const out = runCli(['review', '--repo', reviewRepo('arraybudget')], { home, bin });
+
+    assert.equal(out.ok, false);
+    assert.match(out.error, /maxModelCalls must be an object/);
+  });
+
+  it('keeps a character whole when the stream splits it between two reads', () => {
+    // Each chunk was decoded on its own, so a multibyte character cut in two came out as U+FFFD.
+    const home = tmp('home');
+    writeConfig(home, CURSOR_MODELS);
+    const split = [
+      `case "$1" in --list-models) printf 'm1 - M1\\n'; exit 0 ;; esac`,
+      `printf '{"type":"system","subtype":"init","session_id":"s"}\\n'`,
+      `printf '{"type":"result","is_error":false,"session_id":"s","result":"caf\\303'`,
+      `sleep 0.3`,
+      `printf '\\251"}\\n'`,
+    ].join('\n');
+    const bin = stubBin({ 'cursor-agent': split });
+
+    const out = runCli(['review', '--repo', reviewRepo('utf8')], { home, bin });
+
+    assert.equal(out.ok, true, out.error);
+    assert.equal(out.result, 'café');
+  });
+
+  it('does not start the wrap-up turn once the whole timeout is spent', () => {
+    // A run that ignores SIGINT and SIGTERM outlives the deadline; a 1s wrap-up after it was a
+    // run the timeout had already ruled out.
+    const home = tmp('home');
+    writeConfig(home, CURSOR_MODELS);
+    const log = join(tmp('argv'), 'argv.log');
+    const stubborn = [
+      `case "$1" in --list-models) printf 'm1 - M1\\n'; exit 0 ;; esac`,
+      `echo "$@" >> "${log}"`,
+      `trap '' INT TERM`,
+      `echo '{"type":"system","subtype":"init","session_id":"sess-1"}'`,
+      `while :; do sleep 0.1; done`,
+    ].join('\n');
+    const bin = stubBin({ 'cursor-agent': stubborn });
+
+    const out = runCli(['review', '--repo', reviewRepo('nowrap'), '--timeout', '3'], { home, bin });
+
+    assert.equal(out.ok, false);
+    assert.equal(out.doNotRerun, true);
+    assert.doesNotMatch(readFileSync(log, 'utf8'), /--resume/);
   });
 
   it('gives agy its own timeout below the runner hard kill, so agy can answer before it', () => {
