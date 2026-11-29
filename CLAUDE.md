@@ -167,8 +167,9 @@ tell when it is running inside a subagent, which is why SKILL.md insists on `--c
   runs. Re-measure after a CLI upgrade.
 - The budget unit is the model call, not the tool call: one turn can issue many parallel tool
   calls, and a review's should-fix findings outside the diff were first opened at tool calls 19
-  and 44 but model calls 9 and 10. Every stop is followed by exactly one wrap-up turn in the same
-  session, inside the same `timeoutSeconds`, and is marked `doNotRerun`. Only turns that call
+  and 44 but model calls 9 and 10. A stop is followed by one wrap-up turn in the same session,
+  inside the same `timeoutSeconds`, and is marked `doNotRerun`. There is no wrap-up when the
+  answer already arrived before the stop landed, or when the run outlived the whole timeout. Only turns that call
   tools count: the answering turn has a model-call id and usage event of its own, and counting it
   stopped runs mid-answer. Measured 2026-11-28: a resume keeps every finished turn but not the one
   in flight when SIGINT landed, and streamed usage likewise never covers that in-flight call, so a
