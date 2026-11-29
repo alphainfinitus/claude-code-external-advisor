@@ -1905,6 +1905,19 @@ describe('model-call budget', () => {
     assert.match(out.error, /own 3s deadline/);
   });
 
+  it('tells only an enforcing provider that its run will be stopped', () => {
+    // agy has no watchdog, so a note saying "this run is stopped after N rounds" would be untrue
+    // there, and the wording measurably changes how much a model reads.
+    const home = tmp('home');
+    writeConfig(home, { models: { review: 'agy/gemini-3.1-pro-high' } });
+    const bin = stubBin({ agy: agyStub() });
+
+    const out = runCli(['review', '--repo', reviewRepo('agynote')], { home, bin });
+
+    assert.equal(out.ok, true, out.error);
+    assert.doesNotMatch(readFileSync(out.packetPath, 'utf8'), /Budget for this run/);
+  });
+
   it('gives agy its own timeout below the runner hard kill, so agy can answer before it', () => {
     const home = tmp('home');
     writeConfig(home, { models: { review: 'agy/gemini-3.1-pro-high' } });

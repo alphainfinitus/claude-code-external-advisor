@@ -1413,7 +1413,8 @@ async function invoke({
   mkdirSync(runDir, { recursive: true });
   const packetPath = join(runDir, 'packet.md');
   const budget = p.watch ? maxModelCalls : null;
-  writeFileSync(packetPath, maxModelCalls ? packetBody + budgetNote(maxModelCalls) : packetBody);
+  // Only a provider the watchdog can stop is told it will be stopped.
+  writeFileSync(packetPath, budget ? packetBody + budgetNote(budget) : packetBody);
 
   // Fingerprint both the durable repo and the workspace: for a PR review the agent operates in the
   // worktree, and cleanup deletes it, so a write there would otherwise leave no trace at all.
