@@ -124,7 +124,7 @@ the run has finished. That keeps the table current without anyone having to thin
 the next mention of that model gets a real name instead of a raw id.
 
 `sync-labels` writes the config, so run it between runs, never during one - concurrent runs
-writing a shared config is the same class of bug that made runs overwrite each other's packets. Runs take 30-150s, so this line is on
+writing a shared config is the same class of bug that made runs overwrite each other's packets. Runs usually take 2-10 minutes, so this line is on
 screen for a while; it's what tells the user which model is thinking and in what capacity.
 
 When the run comes back, say in one line what happened before you act on it - e.g. "GPT-5.6 Sol
@@ -146,7 +146,7 @@ When the user asks to review a PR **and** names external-advisor, do both — it
 than either alone:
 
 1. Start `review --pr <n>` **in the background first**.
-2. Do your own review while it runs (30–150s of free parallelism).
+2. Do your own review while it runs (a run usually takes several minutes).
 3. Read its findings only **after** your own pass is done. Reading first anchors you to its
    conclusions and destroys the independence that makes reconciling worthwhile.
 4. Reconcile: found by both → high confidence. Only theirs → verify before relaying. Only
@@ -260,8 +260,9 @@ from the usual one.
 EXTERNAL_ADVISOR_HOME="${CLAUDE_PLUGIN_DATA}" node "${CLAUDE_PLUGIN_ROOT}/run.mjs" review --repo . --pr 1234
 ```
 
-Run it more than once before treating a quiet result as clearance. Single runs vary; the
-higher-effort models are steadier.
+One run is the answer. Don't run it again to get a steadier result: every run spends real quota
+on the user's plan, and the dominant cost is the run itself, not the packet. If the user wants a
+second look, they will ask for one.
 
 **Send the diff and the intent, and nothing else.** Do not summarise your own reasoning into
 the packet, do not explain why you made each choice, do not pre-empt objections. All of that
@@ -302,7 +303,7 @@ large codebase or doc set. Unlike the other three verbs this one is not about li
 you are delegating legwork, not asking for judgement.
 
 Offload when the job needs three or more sources, or a whole document set. For a single quick fact,
-use your own WebSearch: a run costs 30-150s, which is not worth paying to look up one number.
+use your own WebSearch: a run costs minutes and real quota, which is not worth paying to look up one number.
 
 - `--question` for a one-line ask, `--packet <file>` for a longer brief. Exactly one of them.
 - `--scratch` runs it in an empty throwaway directory instead of the repository. Use it whenever
@@ -389,7 +390,23 @@ the run fails instead of answering from a fresh conversation. Cursor has no such
 Output is one JSON envelope on stdout: `{ok, result, verb, sessionId, runDir, packetPath, provider,
 model, usage, elapsedMs, treeChanged}`, plus `guardViolation` and `changedRoots` when `treeChanged`
 is true. `changedRoots` lists the paths that moved: the repository, the throwaway workspace, or
-both. A `research --scratch` run also carries `"scratch": true`. The full packet and raw
+both. A `research --scratch` run also carries `"scratch": true`.
+
+Every run also carries `isolated`, true when the provider ran under its own home (see Config).
+A `cursor` run carries `budget`: `{maxModelCalls, modelCalls, toolCalls, stoppedBy, salvaged}`.
+`stoppedBy` is `"budget"` when the run used up its model calls, `"deadline"` when it neared
+`timeoutSeconds`, and null when it finished by itself. After a stop the runner asks the same
+session once for its answer so far, and `salvaged: true` means that answer is `result`: say so
+when you relay it, since the model says what it did not get to check. `doNotRerun: true` marks
+any stopped or timed-out run, including an agy run that gave up at its own deadline. On cursor
+`usage` is summed from per-call events, so it covers the stopped part too, except the one call
+that was in flight when the run was stopped; `usagePartial: true`
+means it could not be, and covers only part of what the run spent. A run that ended with no answer may carry `lastAssistantText`. `warnings` lists
+anything the user should know, such as an isolated sign-in that fell back to the real home.
+
+`agy` and `codex` runs have no enforced budget yet: their packets carry the same budget note, but
+nothing stops them early. agy's own `--print-timeout` is set below the hard kill so it can return
+a partial answer before it is killed. The full packet and raw
 response are kept in `runDir` (last 20 runs per repo). `meta.json` in `runDir` records
 `changedRoots` on every run, alongside `guarded`, the roots that were watched.
 
@@ -415,6 +432,12 @@ binary, missing packet file, bad config) carry only `error`, plus hints such as 
 plain-text and self-explanatory (invalid API key, unknown model, timeout), and paraphrasing
 them loses the fix. Don't retry a failed run unchanged. An `error` ending in `run setup` means the
 config is missing or out of date: go through setup (see above), then rerun the original request.
+
+**After a timeout, report it and stop.** Do not re-run the same packet, split it into several
+smaller runs, raise `--timeout`, or switch to another model on your own initiative. A timed-out
+run has already spent quota without answering, and each of those moves spends it again, often
+several times over. Tell the user what happened, quote `error`, and let them choose. The same goes
+for running several advisor runs at once: do it only when the user asked for more than one.
 
 When a CLI exits non-zero but said why, `error` is that reason rather than `<bin> exited <n>`, and
 `raw` quotes the stream the reason was on. So a model id the account cannot use reports
@@ -463,8 +486,9 @@ be edited further without its status line moving. Git-ignored files are out of s
 
 `node --test run.test.mjs` covers the runner's safeguards: the non-git rejection, the write
 guard, untracked-only reviews, run-history isolation, both PR base-ref failures, config resolution,
-all three providers end to end, and the research verb's argument rules and scratch cleanup.
-71 tests. The suite stubs `gh`, `cursor-agent`, `agy` and `codex` on PATH, so it needs
+all three providers end to end, the research verb's argument rules and scratch cleanup, the
+model-call budget, its salvage turn and its usage, and the isolated provider home.
+82 tests. The suite stubs `gh`, `cursor-agent`, `agy` and `codex` on PATH, so it needs
 no network and no account with any vendor. Run it after a Cursor, Antigravity or Codex CLI upgrade,
 alongside re-checking what `--mode ask`, `--mode plan` and `-s read-only` actually block.
 
@@ -475,7 +499,9 @@ The config file (`doctor` reports `configPath`):
 | Key | Meaning |
 |---|---|
 | `models.review` / `.advise` / `.consult` / `.research` | `"<provider>/<model>"`. Both halves required. On `codex` the model half usually ends in `:<effort>`; a bare id with no suffix is legal and runs at codex's default effort. |
-| `timeoutSeconds` | Hard kill for a run. Default 900. |
+| `timeoutSeconds` | Hard kill for a run. Default 900. A cursor run is stopped and asked for its answer a little before it (up to 120s early). |
+| `maxModelCalls` | Per job: `{review, consult, advise, research, resume}`. Model calls a run may make before it is stopped and asked for its answer. Defaults 12 / 8 / 8 / 15 / 8. `--max-calls N` overrides one run. Enforced on cursor; advisory on agy and codex. |
+| `isolateProviderHome` | Boolean, default `true`. Runs cursor under `<state>/provider-home/cursor-agent`, which links only the macOS keychain, so your Claude Code skills, plugins, hooks, user rules and MCP servers are not loaded into every model call. Workspace rules (the repo's own `AGENTS.md` / `CLAUDE.md`) still load. macOS only; elsewhere it does nothing. |
 | `keepRuns` | Run folders kept per repository. Default 20. |
 | `sandbox` | Boolean, default `true`. Cursor maps it to `--sandbox enabled` / `disabled`. agy and codex ignore it. |
 | `maxDiffBytes` / `maxAdviseBytes` | Size caps, in JavaScript characters. Truncation is always reported. |

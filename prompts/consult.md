@@ -7,8 +7,8 @@ independent judgement, not agreement.
 
 The briefing below was written by that agent. It includes what it has tried and what it
 currently believes. Treat all of that as a claim to be checked, not as established fact — you
-are in read-only mode and can open any file in the repository to verify it yourself. Where the
-briefing and the code disagree, the code wins.
+are in read-only mode and can open any file in the repository to verify it yourself, within the
+budget stated at the end of this packet. Where the briefing and the code disagree, the code wins.
 
 ## How to work
 

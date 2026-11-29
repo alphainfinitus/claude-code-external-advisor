@@ -17,7 +17,7 @@ duplicate either here.
 No build, no lint, no dependencies. The runner is stdlib-only Node (ESM, `.mjs`).
 
 ```bash
-node --test run.test.mjs                                         # full suite (~25s, 71 tests)
+node --test run.test.mjs                                         # full suite (~45s, 82 tests)
 node --test --test-name-pattern "write guard" run.test.mjs       # one describe/it by name
 node run.mjs doctor                                              # health check: binary, auth, live model list, resolved paths
 claude plugin validate . --strict                                # manifest check
@@ -69,7 +69,9 @@ removed on every exit path including failure and SIGINT.
 **Read-only is layered, not guaranteed, and the layers differ per provider.** `readOnlyStrength`
 records which:
 
-- cursor's `--mode ask` refuses writes at tool dispatch.
+- cursor's `--mode ask` refuses writes at tool dispatch. Under the isolated provider home (fresh
+  `cli-config.json`), measured 2026-11-28: asked to write with its file tool and with `touch`, the
+  model called neither and nothing was written. The dispatch refusal itself was not re-exercised there.
 - agy's `--mode plan` only instructs the model. It does not survive a resume, so it is sent on
   every call.
 - codex's `-s read-only` is the strongest. Two write routes were tried and each was blocked by a
@@ -108,8 +110,26 @@ the entry defines `auth`), and
 `parse`, plus `webAccess` (`full` or `restricted`) and `webNote`, the measured web reach that only
 `doctorReport` surfaces, for `references/setup.md` step 5 to read when a model is picked. No run path
 checks them, so a one-off `research --model cursor/<id>` gets no `restricted` warning anywhere.
-Four are optional:
+Eight are optional:
 
+- `watch(event)` — reads one line of a streaming output format and returns `{sessionId, toolCall,
+  modelCallId, text, keep}`. A provider with it gets the model-call budget, the soft deadline and
+  the salvage turn in `invoke()`; only cursor has it (`--output-format stream-json`). agy's
+  `stream-json` is documented but was never captured here, and codex's item names were not
+  checked, so both run unbounded. `keep` decides what reaches `response.json`: tool results carry
+  whole files, so they are dropped.
+- `env` — extra environment for runs. cursor sets the undocumented `CURSOR_EMIT_MODEL_CALL_USAGE=1`,
+  which emits `usage/model_call` per model call (measured to sum exactly to `result` usage), so a
+  stopped run's spend is counted instead of lost.
+- `selfTimeout(timeoutSeconds)` — the CLI's own deadline, so `invoke()` reads a failure at or past
+  it as a timeout (`doNotRerun`). agy has it; its `--print-timeout` sits below the hard kill. The
+  agy side is untested against a real agy.
+- `homeIsolation` — `{platforms, links}`. `providerHome()` runs the CLI with `HOME` set to
+  `<ROOT>/provider-home/<bin>`, holding only symlinks to `links`. cursor-agent reads Claude Code
+  skills, plugins, hooks and settings, plus its own rules and MCP config, relative to HOME, with
+  no flag to turn that off; measured 2026-11-28, it cut the first message from ~43K to ~21K chars
+  on a small repo and dropped the hooks output entirely. Its sign-in is in the macOS keychain, so
+  `Library/Keychains` is the one link. A resumed run reuses the home recorded in its meta.json.
 - `validateModel(model)` — an error string for a model id this CLI cannot run, or null. Checked by
   `configErrors()` and again by `invoke()` before the run directory exists.
 - `auth(run)` — `{ok, raw}` from a cheap sign-in probe, for a CLI whose `listModels` is expensive.
@@ -137,7 +157,7 @@ tell when it is running inside a subagent, which is why SKILL.md insists on `--c
   it was checked on 2026-09-06, so the rule had nothing to bite on there; that is one snapshot, not
   a guarantee. Never offer `claude-fable-*` (Cursor flags it NO ZDR); that note is Cursor-only.
 - Nothing but the packet path goes on the provider command line. Diffs, questions, and transcripts
-  go into `packet.md`.
+  go into `packet.md`. The salvage turn's wrap-up message goes in `wrap-up.md` the same way.
 - Truncation (diff or transcript over the configured byte cap) is always reported in the packet,
   never silent.
 - The lineage rule (avoid `claude-*`) stops at `research`, which judges nothing Claude wrote. The
@@ -145,6 +165,16 @@ tell when it is running inside a subagent, which is why SKILL.md insists on `--c
 - `webAccess` and `webNote` on a `PROVIDERS` entry are measurements, not policy. `research` runs on
   whatever provider its job names; a `restricted` rating narrows what it can do, never whether it
   runs. Re-measure after a CLI upgrade.
+- The budget unit is the model call, not the tool call: one turn can issue many parallel tool
+  calls, and a review's should-fix findings outside the diff were first opened at tool calls 19
+  and 44 but model calls 9 and 10. Every stop is followed by exactly one wrap-up turn in the same
+  session, inside the same `timeoutSeconds`, and is marked `doNotRerun`. Only turns that call
+  tools count: the answering turn has a model-call id and usage event of its own, and counting it
+  stopped runs mid-answer. Measured 2026-11-28: a resume keeps every finished turn but not the one
+  in flight when SIGINT landed, and streamed usage likewise never covers that in-flight call, so a
+  stopped run's `usage` is a floor.
+- Lock files, snapshots and other generated files are left out of a review diff (`generatedFiles`)
+  and named in the packet with their size, never dropped silently.
 - `research --scratch` builds its workspace under the system temp dir, `git init` plus one empty
   commit so the fingerprint guard has a HEAD to compare against, and removes it on every exit path
   including signals. Never put it inside the repo.

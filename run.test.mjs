@@ -12,6 +12,7 @@ import { execFileSync } from 'node:child_process';
 import {
   chmodSync,
   existsSync,
+  lstatSync,
   mkdirSync,
   mkdtempSync,
   readdirSync,
@@ -352,6 +353,30 @@ describe('review scope', () => {
     assert.match(packet, /## Untracked files/);
     assert.match(packet, /added\.js/);
     assert.match(packet, /No tracked changes/);
+  });
+
+  it('leaves lockfiles and generated snapshots out of the diff, and names each one', () => {
+    // A 102KB drizzle snapshot was 30% of one real packet; the reviewer then paged through it.
+    const home = tmp('home');
+    writeConfig(home, CURSOR_MODELS);
+    const repo = initRepo(tmp('generated'));
+    commit(repo, 'README.md', 'base\n', 'init');
+    writeFileSync(join(repo, 'package-lock.json'), `{"lockfileVersion": 3, "marker": "LOCKBODY"}\n`);
+    mkdirSync(join(repo, 'drizzle', 'meta'), { recursive: true });
+    writeFileSync(join(repo, 'drizzle', 'meta', '0011_snapshot.json'), `{"marker": "SNAPBODY"}\n`);
+    writeFileSync(join(repo, 'src.js'), 'export const y = 2\n');
+    git(repo, 'add', '-A');
+    const bin = stubBin({ 'cursor-agent': AGENT_OK });
+
+    const out = runCli(['review', '--repo', repo], { home, bin });
+
+    assert.equal(out.ok, true, out.error);
+    const packet = readFileSync(out.packetPath, 'utf8');
+    assert.match(packet, /export const y = 2/);
+    assert.doesNotMatch(packet, /LOCKBODY|SNAPBODY/);
+    // Never silent: the reader learns what was left out and where to find it.
+    assert.match(packet, /package-lock\.json/);
+    assert.match(packet, /drizzle\/meta\/0011_snapshot\.json/);
   });
 });
 
@@ -1731,5 +1756,220 @@ describe('codex reporting', () => {
     assert.equal(out.labels.codex['gpt-5.6-terra:xhigh'], 'GPT-5.6-Terra (xhigh)');
     const onDisk = JSON.parse(readFileSync(join(home, 'config.json'), 'utf8'));
     assert.equal(onDisk.modelLabels.codex['gpt-5.6-terra:xhigh'], 'GPT-5.6-Terra (xhigh)');
+  });
+});
+
+/**
+ * cursor-agent stub that speaks `--output-format stream-json`, the shape measured on
+ * cursor-agent 2026.11.19: an init event carrying session_id, then one `tool_call started` event
+ * per tool call tagged with the `model_call_id` of the model turn that issued it, then `result`.
+ * SIGINT exits 130, as the real CLI does ("Aborting operation..."). `--resume` answers at once
+ * with `resumeAnswer`, or never answers when `resumeHangs`. `calls` model turns run before the
+ * natural result; `homeLog` records the HOME each agent call saw.
+ */
+function cursorStreamStub({ calls = 50, resumeAnswer = 'salvaged answer', resumeHangs = false, homeLog = '', listFailsInIsolation = false } = {}) {
+  const list = listFailsInIsolation
+    ? `case "$HOME" in *provider-home*) echo 'Not logged in' >&2; exit 1 ;; esac; printf 'm1 - M1\\n'; exit 0 ;;`
+    : `printf 'm1 - M1\\n'; exit 0 ;;`;
+  const result = (text) =>
+    `{"type":"result","subtype":"success","is_error":false,"result":"${text}","session_id":"sess-1","usage":{"inputTokens":5,"outputTokens":3}}`;
+  return [
+    `case "$1" in`,
+    `  --list-models) ${list}`,
+    `esac`,
+    homeLog ? `echo "$HOME" >> "${homeLog}"` : '',
+    `trap 'echo "Aborting operation..." >&2; exit 130' INT`,
+    `echo '{"type":"system","subtype":"init","session_id":"sess-1"}'`,
+    `case " $* " in *" --resume "*)`,
+    resumeHangs
+      ? `  while :; do sleep 0.1; done ;;`
+      : [
+          `  echo '{"type":"tool_call","subtype":"started","call_id":"0_tool_r1","model_call_id":"r1","session_id":"sess-1","tool_call":{"readToolCall":{"args":{"path":"wrap-up.md"}}}}'`,
+          `  echo '{"type":"usage","subtype":"model_call","model_call_id":"r1","usage":{"inputTokens":4,"outputTokens":1},"session_id":"sess-1"}'`,
+          `  echo '{"type":"usage","subtype":"model_call","model_call_id":"r2","usage":{"inputTokens":4,"outputTokens":2},"session_id":"sess-1"}'`,
+          `  echo '${result(resumeAnswer)}'; exit 0 ;;`,
+        ].join('\n'),
+    `esac`,
+    `i=0`,
+    `while [ $i -lt ${calls} ]; do`,
+    `  i=$((i+1))`,
+    `  echo "{\\"type\\":\\"tool_call\\",\\"subtype\\":\\"started\\",\\"call_id\\":\\"0_tool_m$i\\",\\"model_call_id\\":\\"m$i\\",\\"session_id\\":\\"sess-1\\",\\"tool_call\\":{\\"readToolCall\\":{\\"args\\":{\\"path\\":\\"x\\"}}}}"`,
+    `  echo "{\\"type\\":\\"usage\\",\\"subtype\\":\\"model_call\\",\\"model_call_id\\":\\"m$i\\",\\"usage\\":{\\"inputTokens\\":10,\\"outputTokens\\":1},\\"session_id\\":\\"sess-1\\"}"`,
+    `  sleep 0.05`,
+    `done`,
+    `echo '{"type":"usage","subtype":"model_call","model_call_id":"final","usage":{"inputTokens":10,"outputTokens":5},"session_id":"sess-1"}'`,
+    `echo '${result('natural answer')}'`,
+  ]
+    .filter(Boolean)
+    .join('\n');
+}
+
+function reviewRepo(name) {
+  const repo = initRepo(tmp(name));
+  commit(repo, 'README.md', 'base\n', 'init');
+  writeFileSync(join(repo, 'added.js'), 'export const x = 1\n');
+  return repo;
+}
+
+describe('model-call budget', () => {
+  it('stops a run at its model-call budget and salvages an answer from the same session', () => {
+    // Runs had no ceiling at all: a median of 22 model calls, each re-sending everything read so far.
+    const home = tmp('home');
+    writeConfig(home, CURSOR_MODELS);
+    const bin = stubBin({ 'cursor-agent': cursorStreamStub() });
+
+    const out = runCli(['review', '--repo', reviewRepo('budget'), '--max-calls', '3'], { home, bin });
+
+    assert.equal(out.ok, true, out.error);
+    assert.equal(out.result, 'salvaged answer');
+    assert.equal(out.budget.stoppedBy, 'budget');
+    assert.equal(out.budget.salvaged, true);
+    assert.equal(out.budget.maxModelCalls, 3);
+    // A stopped run must not read as an invitation to try again.
+    assert.equal(out.doNotRerun, true);
+  });
+
+  it('lets a run that answers exactly at its budget finish, instead of stopping it mid-answer', () => {
+    // The answering turn calls no tools but has a model-call id of its own; counting it stopped
+    // runs while they were delivering the answer.
+    const home = tmp('home');
+    writeConfig(home, CURSOR_MODELS);
+    const bin = stubBin({ 'cursor-agent': cursorStreamStub({ calls: 3 }) });
+
+    const out = runCli(['review', '--repo', reviewRepo('atcap'), '--max-calls', '3'], { home, bin });
+
+    assert.equal(out.ok, true, out.error);
+    assert.equal(out.result, 'natural answer');
+    assert.equal(out.budget.stoppedBy, null);
+    assert.notEqual(out.doNotRerun, true);
+  });
+
+  it('counts what a stopped run spent before the stop, not only the wrap-up turn', () => {
+    // `result` reports only the turn that produced it, so a stopped run looked nearly free.
+    const home = tmp('home');
+    writeConfig(home, CURSOR_MODELS);
+    const bin = stubBin({ 'cursor-agent': cursorStreamStub() });
+
+    const out = runCli(['review', '--repo', reviewRepo('budgetusage'), '--max-calls', '3'], { home, bin });
+
+    assert.equal(out.ok, true, out.error);
+    // At least the 3 budgeted calls at 10 input tokens each, all streamed before the stop.
+    assert.ok(out.usage.inputTokens >= 30, JSON.stringify(out.usage));
+    assert.notEqual(out.usagePartial, true);
+  });
+
+  it('keeps the session id when a run times out and nothing could be salvaged', () => {
+    // A killed run used to print nothing parseable, so its session id - and any way to inspect
+    // what it spent - was lost.
+    const home = tmp('home');
+    writeConfig(home, CURSOR_MODELS);
+    const bin = stubBin({ 'cursor-agent': cursorStreamStub({ calls: 100000, resumeHangs: true }) });
+
+    const out = runCli(['review', '--repo', reviewRepo('deadline'), '--timeout', '3'], { home, bin });
+
+    assert.equal(out.ok, false);
+    assert.equal(out.sessionId, 'sess-1');
+    assert.equal(out.doNotRerun, true);
+    const meta = JSON.parse(readFileSync(join(out.runDir, 'meta.json'), 'utf8'));
+    assert.equal(meta.sessionId, 'sess-1');
+  });
+
+  it('refuses a model-call budget that is not a positive whole number', () => {
+    const home = tmp('home');
+    writeConfig(home, { ...CURSOR_MODELS, maxModelCalls: { review: 0 } });
+    const bin = stubBin({ 'cursor-agent': cursorStreamStub() });
+
+    const out = runCli(['review', '--repo', reviewRepo('badbudget')], { home, bin });
+
+    assert.equal(out.ok, false);
+    assert.match(out.error, /maxModelCalls\.review/);
+  });
+
+  it('marks an agy run that gave up at its own deadline as not to be re-run', () => {
+    // agy reports its own timeout as an ordinary error, which read as "try again".
+    const home = tmp('home');
+    writeConfig(home, { models: { review: 'agy/gemini-3.1-pro-high' } });
+    const slow = [
+      `case "$1" in models) printf 'gemini-3.1-pro-high\\tGemini\\n'; exit 0 ;; esac`,
+      `case "$*" in *"-p=/config"*) echo '{"conversation_id":"","status":"SUCCESS","response":"c","command":{"name":"config","data":{"config":{}}}}'; exit 0 ;; esac`,
+      `sleep 3`,
+      `echo '{"conversation_id":"agy-1","status":"ERROR","error":"print timeout reached"}'`,
+      `exit 1`,
+    ].join('\n');
+    const bin = stubBin({ agy: slow });
+
+    const out = runCli(['review', '--repo', reviewRepo('agyself'), '--timeout', '4'], { home, bin });
+
+    assert.equal(out.ok, false);
+    assert.equal(out.doNotRerun, true);
+    assert.match(out.error, /own 3s deadline/);
+  });
+
+  it('gives agy its own timeout below the runner hard kill, so agy can answer before it', () => {
+    const home = tmp('home');
+    writeConfig(home, { models: { review: 'agy/gemini-3.1-pro-high' } });
+    const log = join(tmp('argv'), 'argv.log');
+    const bin = stubBin({ agy: agyStub({ argvLog: log }) });
+
+    const out = runCli(['review', '--repo', reviewRepo('agytimeout'), '--timeout', '600'], { home, bin });
+
+    assert.equal(out.ok, true, out.error);
+    const run = readFileSync(log, 'utf8').trim().split('\n').filter((l) => !l.includes('-p=/config')).pop();
+    assert.match(run, /--print-timeout 540s/);
+  });
+});
+
+describe('provider home isolation', () => {
+  it('runs cursor with an isolated home that links only the keychain', () => {
+    // cursor-agent loaded 103 Claude Code skill descriptions, plugin hooks and user rules into
+    // every model call: about 31K tokens re-sent per call, none of it useful to a reviewer.
+    const home = tmp('home');
+    writeConfig(home, CURSOR_MODELS);
+    const homeLog = join(tmp('homelog'), 'home.log');
+    const bin = stubBin({ 'cursor-agent': cursorStreamStub({ calls: 1, homeLog }) });
+
+    const out = runCli(['review', '--repo', reviewRepo('iso')], { home, bin });
+
+    assert.equal(out.ok, true, out.error);
+    const seen = readFileSync(homeLog, 'utf8').trim().split('\n').pop();
+    if (process.platform === 'darwin') {
+      assert.equal(out.isolated, true);
+      assert.equal(seen, join(home, 'provider-home', 'cursor-agent'));
+      // The sign-in lives in the macOS keychain, which is the one thing the isolated home keeps.
+      assert.ok(lstatSync(join(seen, 'Library', 'Keychains')).isSymbolicLink());
+    } else {
+      // Where the credential store lives off macOS was never measured, so nothing is isolated.
+      assert.equal(out.isolated, false);
+      assert.notEqual(seen, join(home, 'provider-home', 'cursor-agent'));
+    }
+  });
+
+  it('falls back to the real home with a warning when the isolated sign-in fails', () => {
+    const home = tmp('home');
+    writeConfig(home, CURSOR_MODELS);
+    const bin = stubBin({ 'cursor-agent': cursorStreamStub({ calls: 1, listFailsInIsolation: true }) });
+
+    const out = runCli(['review', '--repo', reviewRepo('isofallback')], { home, bin });
+
+    assert.equal(out.ok, true, out.error);
+    assert.equal(out.isolated, false);
+    if (process.platform === 'darwin') assert.match(out.warnings.join('\n'), /isolated home/);
+  });
+
+  it('resumes an isolated run inside the same isolated home', () => {
+    // The session lives under the home it ran in; resuming it from the real home finds nothing.
+    const home = tmp('home');
+    writeConfig(home, CURSOR_MODELS);
+    const homeLog = join(tmp('homelog'), 'home.log');
+    const bin = stubBin({ 'cursor-agent': cursorStreamStub({ calls: 1, homeLog }) });
+    const repo = reviewRepo('isoresume');
+    const first = runCli(['review', '--repo', repo], { home, bin });
+    assert.equal(first.ok, true, first.error);
+
+    const out = runCli(['resume', '--repo', repo, '--session', 'sess-1', '--message', 'and?'], { home, bin });
+
+    assert.equal(out.ok, true, out.error);
+    const lines = readFileSync(homeLog, 'utf8').trim().split('\n');
+    assert.equal(lines[lines.length - 1], lines[0]);
   });
 });
