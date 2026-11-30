@@ -393,21 +393,22 @@ is true. `changedRoots` lists the paths that moved: the repository, the throwawa
 both. A `research --scratch` run also carries `"scratch": true`.
 
 Every run also carries `isolated`, true when the provider ran under its own home (see Config).
-A `cursor` run carries `budget`: `{maxModelCalls, modelCalls, toolCalls, stoppedBy, salvaged}`.
+A `cursor` or `agy` run carries `budget`: `{maxModelCalls, modelCalls, toolCalls, stoppedBy, salvaged}`.
 `stoppedBy` is `"budget"` when the run used up its model calls, `"deadline"` when it neared
 `timeoutSeconds`, and null when it finished by itself. After a stop the runner asks the same
 session once for its answer so far, and `salvaged: true` means that answer is `result`: say so
 when you relay it, since the model says what it did not get to check. `doNotRerun: true` marks
 any stopped or timed-out run, including an agy run that gave up at its own deadline. On cursor
-`usage` is summed from per-call events, so it covers the stopped part too, except the one call
-that was in flight when the run was stopped; `usagePartial: true`
+and agy `usage` is summed from per-call events, so it covers the stopped part too, except the one
+call that was in flight when the run was stopped; `usagePartial: true`
 means it could not be, and covers only part of what the run spent. A run that ended with no answer may carry `lastAssistantText`. `warnings` lists
 anything the user should know, such as an isolated sign-in that fell back to the real home.
 
-`agy` and `codex` runs have no enforced budget yet, so nothing stops them early and their packets
-carry no budget note. agy's own `--print-timeout` is set below the hard kill so it can return
-a partial answer before it is killed. The full packet and raw
-response are kept in `runDir` (last 20 runs per repo). `meta.json` in `runDir` records
+`codex` runs have no enforced budget yet, so nothing stops them early and their packets carry no
+budget note. agy's own `--print-timeout` sits after the soft stop and before the hard kill. If it
+fires anyway, agy returns no answer at all, and the run is marked `doNotRerun`. The full packet and raw
+response are kept in `runDir` (last 20 runs per repo). After a stop, `response.json` holds the
+stopped run and `wrap-up-response.json` the wrap-up turn. `meta.json` in `runDir` records
 `changedRoots` on every run, alongside `guarded`, the roots that were watched.
 
 `result` is the model's prose, ending in a fenced JSON block (verdict + findings for review,
@@ -488,7 +489,7 @@ be edited further without its status line moving. Git-ignored files are out of s
 guard, untracked-only reviews, run-history isolation, both PR base-ref failures, config resolution,
 all three providers end to end, the research verb's argument rules and scratch cleanup, the
 model-call budget, its salvage turn and its usage, and the isolated provider home.
-87 tests. The suite stubs `gh`, `cursor-agent`, `agy` and `codex` on PATH, so it needs
+101 tests. The suite stubs `gh`, `cursor-agent`, `agy` and `codex` on PATH, so it needs
 no network and no account with any vendor. Run it after a Cursor, Antigravity or Codex CLI upgrade,
 alongside re-checking what `--mode ask`, `--mode plan` and `-s read-only` actually block.
 
@@ -499,9 +500,9 @@ The config file (`doctor` reports `configPath`):
 | Key | Meaning |
 |---|---|
 | `models.review` / `.advise` / `.consult` / `.research` | `"<provider>/<model>"`. Both halves required. On `codex` the model half usually ends in `:<effort>`; a bare id with no suffix is legal and runs at codex's default effort. |
-| `timeoutSeconds` | Hard kill for a run. Default 900. A cursor run is stopped and asked for its answer a little before it (up to 120s early). |
-| `maxModelCalls` | Per job: `{review, consult, advise, research, resume}`. Model calls a run may make before it is stopped and asked for its answer. Defaults 12 / 8 / 8 / 15 / 8. `--max-calls N` overrides one run. Enforced on cursor only; agy and codex ignore it for now. |
-| `isolateProviderHome` | Boolean, default `true`. Runs cursor under `<state>/provider-home/cursor-agent`, which links only the macOS keychain, so your Claude Code skills, plugins, hooks, user rules and MCP servers are not loaded into every model call. Workspace rules (the repo's own `AGENTS.md` / `CLAUDE.md`) still load. macOS only; elsewhere it does nothing. |
+| `timeoutSeconds` | Hard kill for a run. Default 900. A cursor or agy run is stopped and asked for its answer a little before it (up to 120s early). |
+| `maxModelCalls` | Per job: `{review, consult, advise, research, resume}`. Model calls a run may make before it is stopped and asked for its answer. Defaults 12 / 8 / 8 / 15 / 8. `--max-calls N` overrides one run. Enforced on cursor and agy; codex ignores it for now. |
+| `isolateProviderHome` | Boolean, default `true`. Runs cursor under `<state>/provider-home/cursor-agent`, which links only the macOS keychain, so your Claude Code skills, plugins, hooks, user rules and MCP servers are not loaded into every model call. Runs agy under `<state>/provider-home/agy`, which links the macOS keychain, agy's sign-in token file and its own `settings.json`, so its plugins, skills, MCP servers and `GEMINI.md` are not loaded either; the settings link keeps your `toolPermission`. Workspace rules (the repo's own `AGENTS.md` / `CLAUDE.md`) still load. macOS only; elsewhere it does nothing. |
 | `keepRuns` | Run folders kept per repository. Default 20. |
 | `sandbox` | Boolean, default `true`. Cursor maps it to `--sandbox enabled` / `disabled`. agy and codex ignore it. |
 | `maxDiffBytes` / `maxAdviseBytes` | Size caps, in JavaScript characters. Truncation is always reported. |

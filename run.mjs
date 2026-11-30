@@ -156,10 +156,14 @@ function codexErrorText(message) {
   return raw;
 }
 
-/** agy's own deadline: a minute under the hard kill, or a quarter under it for short runs. */
+/**
+ * agy's own deadline: a minute under the hard kill, or an eighth under it for short runs. It lands
+ * after the soft deadline in invoke() (a quarter, at most two minutes, under the hard kill) for
+ * any timeout of 5s or more: agy's deadline returns an empty answer, while the soft deadline gets
+ * a wrap-up turn. Below 5s there is no whole second between the two.
+ */
 function agyPrintTimeout(timeoutSeconds) {
-  const s = timeoutSeconds > 240 ? timeoutSeconds - 60 : timeoutSeconds * 0.75;
-  return Math.max(1, Math.floor(s));
+  return Math.max(1, Math.floor(timeoutSeconds - Math.min(60, timeoutSeconds / 8)));
 }
 
 /**
@@ -179,7 +183,8 @@ function agyPrintTimeout(timeoutSeconds) {
  * for a model id this CLI cannot run; it is checked before any run directory exists.
  * `auth(run)` returns {ok, raw} for CLIs that can answer "signed in?" more cheaply than
  * listModels; a provider without one uses listModels as its probe.
- * `verifySession(requested, returned)` and `warnings(run)` are the other two.
+ * `verifySession(requested, returned)` and `warnings(run)` are the other two. `watch(event, state)`,
+ * `env`, `selfTimeout` and `homeIsolation` are described where cursor and agy define them.
  */
 const PROVIDERS = {
   cursor: {
@@ -291,7 +296,7 @@ const PROVIDERS = {
     readOnlyStrength: 'prompt',
     webAccess: 'full',
     webNote:
-      'search_web and read_url_content are both present and work in plan mode, re-measured on agy 1.1.27 on 2026-09-05. A chrome-devtools MCP browser was listed alongside them on agy 1.1.26 on 2026-09-04 and has not been re-measured since.',
+      'search_web and read_url_content are both present and work in plan mode, re-measured on agy 1.1.27 on 2026-09-05. A chrome-devtools MCP browser was listed alongside them on agy 1.1.26 on 2026-09-04 and has not been re-measured since. On agy 1.5.19 on 2026-11-29, search_web worked in both the real and the isolated home; read_url_content was still advertised, but the model never called it: asked by name (once in each home), it fetched the page with curl through run_command instead. So URL fetch now rests on run_command, not on read_url_content.',
     selfTimeout: agyPrintTimeout,
     buildArgs({ model, addDir, timeoutSeconds, resume, prompt }) {
       // `-p` consumes the next token as the prompt, so the prompt must ride on `-p=` and come
@@ -299,10 +304,14 @@ const PROVIDERS = {
       // Workspace is the child process cwd; agy has no workspace flag. --print-timeout must come
       // from our timeout or agy's own 5-minute timer fires first. Plan mode does not persist
       // across a resume, so it is sent on every call, including this one.
-      const a = [`-p=${prompt || ''}`, '--mode', 'plan', '--output-format', 'json'];
+      // stream-json, not json: json prints only at exit, so a stopped run gave the watchdog
+      // nothing to count. Its final `result` event carries the json envelope, so parse() reads both.
+      const a = [`-p=${prompt || ''}`, '--mode', 'plan', '--output-format', 'stream-json'];
       if (model) a.push('--model', model);
-      // Below the runner's hard kill, so agy returns what it has instead of being killed mid-turn.
-      // `selfTimeout` below lets invoke() recognise a run that ended there.
+      // Below the runner's hard kill, so agy ends the run itself instead of being killed. Measured
+      // on agy 1.5.19: it exits 3 with status ERROR, finished_reason "print_timeout" and an EMPTY
+      // response, not a partial one. The soft deadline lands first so a wrap-up turn can answer;
+      // `selfTimeout` below lets invoke() recognise a run that ended here anyway.
       a.push('--print-timeout', `${agyPrintTimeout(timeoutSeconds)}s`);
       if (addDir) a.push('--add-dir', addDir);
       // --continue picks the globally most recent conversation and is unsafe for a runner.
@@ -324,7 +333,49 @@ const PROVIDERS = {
         });
       return { ok: true, models, raw: res.stdout };
     },
-    // Stdout is exactly one JSON line. Failures set status "ERROR" and an `error` string.
+    // Reads one stream-json event for the budget watchdog. Measured on agy 1.5.19 on 2026-11-29:
+    // `init` and every `step_update` carry conversation_id. Each `agent_response` step that ends
+    // (state DONE) is one model call with its own usage, and those summed exactly to the final
+    // `result` usage. A `tool` step fires ACTIVE then DONE under one step_index and does not name
+    // the response that issued it, so `s` (this run's scratch state) remembers the last response;
+    // tool steps after one response share its id, which is how parallel calls count once. The
+    // answer arrives as `text_delta` fragments, so they are joined per step. `result` usage is
+    // cumulative across a resumed conversation, so only per-step usage is ever summed. `keep`
+    // drops tool steps (their output holds whole files) and the delta fragments.
+    watch(o, s) {
+      const st = o.event === 'step_update' && o.step_update && typeof o.step_update === 'object' ? o.step_update : null;
+      const res = o.event === 'result' && o.result && typeof o.result === 'object' ? o.result : null;
+      const sessionId = o.conversation_id || (st && st.conversation_id) || (res && res.conversation_id) || null;
+      if (!st) return { sessionId, keep: true };
+      const idx = st.step_index;
+      if (st.step_type === 'tool') {
+        s.toolSteps = s.toolSteps || new Set();
+        const first = !s.toolSteps.has(idx);
+        s.toolSteps.add(idx);
+        return {
+          sessionId,
+          toolCall: first,
+          // Only turns that call tools count toward the budget: the answering response is never
+          // followed by a tool step, so it never gets an id here.
+          modelCallId: `agy-${s.lastResponse ?? 'pre'}`,
+          keep: false,
+        };
+      }
+      if (st.step_type === 'agent_response') {
+        let text = null;
+        if (typeof st.text_delta === 'string') {
+          s.text = s.text || {};
+          s.text[idx] = (s.text[idx] || '') + st.text_delta;
+          text = s.text[idx];
+        }
+        const done = st.state === 'DONE';
+        if (done) s.lastResponse = idx;
+        return { sessionId, text, usage: done && st.usage ? st.usage : null, keep: done };
+      }
+      return { sessionId, keep: st.state === 'DONE' };
+    },
+    // Success ends with a `result` event; `--output-format json` prints the same envelope as one
+    // top-level line, which is still read. Failures set status "ERROR" and an `error` string.
     parse(stdout) {
       const lines = stdout.trim().split('\n').filter(Boolean);
       for (let i = lines.length - 1; i >= 0; i--) {
@@ -334,6 +385,7 @@ const PROVIDERS = {
         } catch {
           continue;
         }
+        if (o && o.event === 'result' && o.result && typeof o.result === 'object') o = o.result;
         if (!o || typeof o !== 'object' || !('status' in o)) continue;
         return {
           ok: o.status === 'SUCCESS',
@@ -344,6 +396,24 @@ const PROVIDERS = {
         };
       }
       return null;
+    },
+    // agy reads its plugins, skills, MCP servers and GEMINI.md from ~/.gemini; measured on agy
+    // 1.5.19 on 2026-11-29 that was half of the first call (20,271 input tokens down to 10,261 on a
+    // small repo). Sign-in moved between releases: 1.5.19 read it from the macOS keychain, and
+    // 1.5.20 (an auto-update, same day) keeps it in antigravity-oauth-token, failing to save it back
+    // to the keychain from another HOME. Without that link two of three isolated runs on 1.5.20
+    // failed sign-in and fell back to the real home; with it alone, sign-in worked. Both are linked,
+    // and a link whose target is missing is harmless. The settings.json link is load-bearing too: it
+    // carries the user's toolPermission, and without it the default "request-review" made a
+    // headless run call no tools at all and still report SUCCESS. A dangling link (no settings
+    // file) falls back to the defaults without an error, as the real home would.
+    homeIsolation: {
+      platforms: ['darwin'],
+      links: [
+        'Library/Keychains',
+        '.gemini/antigravity-cli/antigravity-oauth-token',
+        '.gemini/antigravity-cli/settings.json',
+      ],
     },
     // An unknown --conversation id prints a warning on stderr and silently starts a NEW
     // conversation with exit 0, so the returned id is the only reliable signal.
@@ -694,19 +764,22 @@ function parseArgs(argv) {
   return out;
 }
 
-/** Runs git and throws on failure. For the few calls whose failure has to stop the run. */
-function gitStrict(repo, args) {
+/**
+ * Runs git and throws on failure. For the few calls whose failure has to stop the run. `input`,
+ * when given, is written to git's stdin, for lists too long to pass as arguments.
+ */
+function gitStrict(repo, args, input) {
   return execFileSync('git', args, {
     cwd: repo,
     encoding: 'utf8',
     maxBuffer: 64 * 1024 * 1024,
-    stdio: ['ignore', 'pipe', 'pipe'],
+    ...(input === undefined ? { stdio: ['ignore', 'pipe', 'pipe'] } : { input, stdio: ['pipe', 'pipe', 'pipe'] }),
   });
 }
 
-function git(repo, args) {
+function git(repo, args, input) {
   try {
-    return gitStrict(repo, args);
+    return gitStrict(repo, args, input);
   } catch {
     return '';
   }
@@ -802,10 +875,13 @@ function pruneRuns(dir, keep) {
  * SIGKILL 5s later. The prompt, if there is one, is already inside argv - the CLIs disagree
  * about where it goes, so only the provider's buildArgs decides.
  *
- * With `watch` (a provider's stream-event reader), stdout is read line by line. The session id is
+ * With `watch` (a provider's stream-event reader), stdout is read line by line. Each call gets the
+ * event and a scratch object that lives for this one run, for a CLI whose events only make sense
+ * in sequence (agy's tool steps do not name the model turn that issued them). The session id is
  * taken from the first event that has one, distinct model calls are counted, and the run is
  * stopped once it starts call `maxModelCalls + 1` or reaches `softSeconds`. A stop is SIGINT
- * first, which cursor handles by aborting the turn and saving the session, then SIGTERM and
+ * first, which cursor and agy both handle by aborting the turn and saving the session (agy still
+ * prints its `result`), then SIGTERM and
  * SIGKILL if it does not exit. Only events the watcher marks `keep` are stored in `stdout`.
  */
 function runAgent(bin, argv, cwd, timeoutSeconds, opts = {}) {
@@ -823,12 +899,17 @@ function runAgent(bin, argv, cwd, timeoutSeconds, opts = {}) {
     let streamedUsage = null;
     let pending = '';
     const modelCalls = new Set();
+    // Per run, never per provider: a salvage turn must not inherit the stopped run's state.
+    const watchState = {};
     const timers = [];
+    let exited = false;
     // Decoded by the stream, so a multibyte character split across two chunks stays whole.
     child.stdout.setEncoding('utf8');
     child.stderr.setEncoding('utf8');
     const stop = (reason) => {
-      if (stoppedBy || timedOut) return;
+      // Once the child has exited there is nothing to stop, and a kill timer set now would only
+      // hold the event loop open.
+      if (exited || stoppedBy || timedOut) return;
       stoppedBy = reason;
       child.kill('SIGINT');
       timers.push(
@@ -846,7 +927,7 @@ function runAgent(bin, argv, cwd, timeoutSeconds, opts = {}) {
         if (line.trim()) stdout += `${line}\n`;
         return;
       }
-      const w = (o && typeof o === 'object' && watch(o)) || {};
+      const w = (o && typeof o === 'object' && watch(o, watchState)) || {};
       if (w.sessionId && !sessionId) sessionId = w.sessionId;
       if (w.text) lastText = w.text;
       if (w.toolCall) toolCalls++;
@@ -882,9 +963,13 @@ function runAgent(bin, argv, cwd, timeoutSeconds, opts = {}) {
       timers.push(setTimeout(() => child.kill('SIGKILL'), 5000));
     }, timeoutSeconds * 1000);
     const done = (code, extraErr) => {
+      if (exited) return;
+      exited = true;
+      // The last line can arrive without a newline. It is read after the exit, so it can no longer
+      // stop a run that has already finished, and before the timers are cleared, so none survive.
+      if (watch && pending) onLine(pending);
       clearTimeout(term);
       for (const t of timers) clearTimeout(t);
-      if (watch && pending) onLine(pending);
       resolveP({
         code,
         stdout,
@@ -924,12 +1009,18 @@ function providerHome(p, cfg, prefer) {
         lstatSync(link);
         present = true;
       } catch {}
-      if (!present) symlinkSync(join(homedir(), rel), link);
+      try {
+        if (!present) symlinkSync(join(homedir(), rel), link);
+      } catch (e) {
+        // Two runs started together on a fresh install both see the link missing; the second
+        // one to create it gets EEXIST, and the link it wanted is there.
+        if (!e || e.code !== 'EEXIST') throw e;
+      }
     }
-  } catch {
+  } catch (e) {
     // An unwritable state root must not take doctor down with it; the sign-in probe in the real
-    // home still runs, and the run reports `isolated: false`.
-    return { env: process.env, isolated: false };
+    // home still runs, the run reports `isolated: false`, and `failed` lets invoke() say why.
+    return { env: process.env, isolated: false, failed: `${home}: ${(e && e.message) || e}` };
   }
   return { env: { ...process.env, HOME: home }, isolated: true, home };
 }
@@ -1015,13 +1106,28 @@ function readPrompt(name) {
 function collectDiff(repo, base, maxBytes, baseLabel) {
   const range = base ? `${base}...HEAD` : 'HEAD';
   const label = base ? `${baseLabel || base}...HEAD (merge-base)` : 'uncommitted working tree (vs HEAD)';
-  const excluded = generatedFiles(repo, range);
+  // Diff paths are relative to the top of the repository whatever the cwd, while a pathspec is
+  // relative to the cwd, so with `--repo` a subdirectory the exclusions are run from the top.
+  const top = git(repo, ['rev-parse', '--show-toplevel']).trim() || repo;
+  const excluded = generatedFiles(top, range);
   // Pathspec magic, so the stat and the body agree on what was left out.
   const spec = excluded.length
-    ? ['--', '.', ...excluded.flatMap((e) => [e.path, ...e.also]).map((path) => `:(exclude,literal)${path}`)]
+    ? ['--', ':(top)', ...excluded.flatMap((e) => [e.path, ...e.also]).map((path) => `:(top,exclude,literal)${path}`)]
     : [];
-  const stat = git(repo, ['diff', '--stat', range, ...spec]);
-  let diff = git(repo, ['diff', range, ...spec]);
+  // With exclusions a failure is fatal: git() would return '' (thousands of excluded paths exceed
+  // the argument limit), and an empty diff reads as "only generated files changed".
+  const run = (args) => {
+    if (!spec.length) return git(top, args);
+    try {
+      return gitStrict(top, args);
+    } catch (e) {
+      fail(
+        `could not build the review diff while leaving out ${excluded.length} lock and generated files: ${String((e && e.message) || e).split('\n')[0]}`,
+      );
+    }
+  };
+  const stat = run(['diff', '--stat', range, ...spec]);
+  let diff = run(['diff', range, ...spec]);
   const untracked = base ? '' : git(repo, ['ls-files', '--others', '--exclude-standard']).trim();
   let truncated = null;
   if (diff.length > maxBytes) {
@@ -1065,12 +1171,20 @@ function generatedFiles(repo, range) {
   }
   const paths = rows.map((r) => r.path);
   const marked = new Set();
+  const kept = new Set();
   if (paths.length) {
-    // `check-attr -z` prints path NUL attr NUL value NUL, one triple per path.
-    const out = git(repo, ['check-attr', '-z', 'linguist-generated', '--', ...paths]).split('\0');
-    for (let i = 0; i + 2 < out.length; i += 3) if (out[i + 2] === 'set' || out[i + 2] === 'true') marked.add(out[i]);
+    // `check-attr -z` prints path NUL attr NUL value NUL, one triple per path. The paths go on
+    // stdin, so thousands of them cannot exceed the argument limit.
+    const out = git(repo, ['check-attr', '-z', '--stdin', 'linguist-generated'], `${paths.join('\0')}\0`).split('\0');
+    for (let i = 0; i + 2 < out.length; i += 3) {
+      if (out[i + 2] === 'set' || out[i + 2] === 'true') marked.add(out[i]);
+      // `-linguist-generated` or `=false` is the repo asking for the file to be reviewed.
+      if (out[i + 2] === 'unset' || out[i + 2] === 'false') kept.add(out[i]);
+    }
   }
-  return rows.filter((r) => marked.has(r.path) || GENERATED_PATTERNS.some((re) => re.test(r.path)));
+  return rows.filter(
+    (r) => !kept.has(r.path) && (marked.has(r.path) || GENERATED_PATTERNS.some((re) => re.test(r.path))),
+  );
 }
 
 /**
@@ -1406,6 +1520,11 @@ async function invoke({
   // has a cheaper way to ask than its listModels, which on codex fetches the whole catalogue.
   const warnings = [];
   let home = providerHome(p, cfg, preferIsolated);
+  if (home.failed) {
+    warnings.push(
+      `${p.bin} could not set up its isolated home (${home.failed}), so this run used your real home and loaded your skills, rules, hooks and MCP servers into every call.`,
+    );
+  }
   const probeIn = (h) => (p.auth ? p.auth(providerRunner(p, ws, h.env)) : p.listModels(providerRunner(p, ws, h.env)));
   let probe = await probeIn(home);
   // A resumed isolated run cannot fall back: its session is only in the isolated home.
@@ -1450,6 +1569,7 @@ async function invoke({
   // The soft deadline leaves room for the wrap-up turn inside the same timeoutSeconds.
   const softSeconds = budget ? timeoutSeconds - Math.min(120, timeoutSeconds * 0.25) : null;
   const runEnv = p.env ? { ...home.env, ...p.env } : home.env;
+  const startedAt = new Date().toISOString();
   const res = await runAgent(p.bin, argv, ws, timeoutSeconds, {
     env: runEnv,
     watch: p.watch,
@@ -1472,9 +1592,13 @@ async function invoke({
   // An exit forced by our own SIGINT is not a CLI failure when the answer arrived first.
   const settled = (r) => (r.stoppedBy && answered(r) ? { ...r, code: 0 } : r);
   let salvage = null;
+  // A resume that landed in a different conversation (agy starts a new one for an unknown id and
+  // exits 0) must not be wrapped up: the wrap-up would resume the wrong conversation and pass the
+  // session check against itself.
+  const wrongSession = Boolean(resume && p.verifySession && res.sessionId && !p.verifySession(resume, res.sessionId));
   // A run that outlived the whole timeout (it ignored SIGINT until the hard kill) gets no wrap-up.
   const remaining = timeoutSeconds - res.elapsedMs / 1000;
-  if (res.stoppedBy && res.sessionId && !answered(res) && remaining >= 1) {
+  if (res.stoppedBy && res.sessionId && !wrongSession && !answered(res) && remaining >= 1) {
     // Like the packet, the wrap-up goes in a file and only its path goes on the command line.
     const wrapPath = join(runDir, 'wrap-up.md');
     writeFileSync(wrapPath, `${WRAP_UP}\n`);
@@ -1502,11 +1626,19 @@ async function invoke({
   const treeChanged = changedRoots.length > 0;
 
   const last = salvage || res;
-  writeFileSync(join(runDir, 'response.json'), last.stdout || last.stderr || '');
+  // The stopped run and its wrap-up are kept apart, so the investigation is not lost to the answer.
+  writeFileSync(join(runDir, 'response.json'), res.stdout || res.stderr || '');
+  if (salvage) writeFileSync(join(runDir, 'wrap-up-response.json'), salvage.stdout || salvage.stderr || '');
 
   let envelope;
-  if (salvage) {
-    envelope = buildEnvelope(p, settled(salvage), timeoutSeconds, res.sessionId);
+  if (wrongSession) {
+    envelope = {
+      ok: false,
+      error: `${p.bin} returned conversation ${res.sessionId} but ${resume} was requested; the session was not resumed`,
+      raw: (res.stdout || '').trim().slice(0, 4000),
+    };
+  } else if (salvage) {
+    envelope = buildEnvelope(p, settled(salvage), timeoutSeconds, resume || res.sessionId);
     if (!envelope.ok) {
       envelope = {
         ok: false,
@@ -1530,8 +1662,13 @@ async function invoke({
   }
   const usagePartial = streamed.length ? false : Boolean(res.stoppedBy || res.timedOut);
   // A provider that gives up at its own deadline reports a plain error; it still spent the run.
+  // A run the runner itself stopped or killed did not reach that deadline, whatever the clock says.
   const selfTimedOut = Boolean(
-    !envelope.ok && p.selfTimeout && res.elapsedMs >= p.selfTimeout(timeoutSeconds) * 950,
+    !envelope.ok &&
+      !res.stoppedBy &&
+      !res.timedOut &&
+      p.selfTimeout &&
+      res.elapsedMs >= p.selfTimeout(timeoutSeconds) * 950,
   );
   if (selfTimedOut) envelope.error = `${p.bin} stopped at its own ${p.selfTimeout(timeoutSeconds)}s deadline: ${envelope.error}`;
   // The text the model wrote last, kept for a run that ended with no answer.
@@ -1557,19 +1694,21 @@ async function invoke({
     runDir,
     packetPath,
     packetBytes: Buffer.byteLength(packetBody),
-    elapsedMs: res.elapsedMs,
+    // The stopped run and its wrap-up together, as the envelope reports it.
+    elapsedMs: res.elapsedMs + (salvage ? salvage.elapsedMs : 0),
     exitCode: res.code,
     timedOut: res.timedOut || selfTimedOut || Boolean(salvage && salvage.timedOut),
     treeChanged,
     guarded: ws === repo ? [repo] : [repo, ws],
     changedRoots,
     sessionId,
-    // On a stopped run only the wrap-up turn reports usage; the stopped part is not counted.
+    // Summed from per-call events when the provider streams them, so a stopped run's part counts
+    // too, except the call in flight at the stop. `usagePartial` marks a run where it could not be.
     usage: envelope.usage || null,
     usagePartial,
     isolated: home.isolated,
     budget: budgetReport,
-    startedAt: new Date(Date.now() - res.elapsedMs).toISOString(),
+    startedAt,
     ...(extraMeta || {}),
   };
   writeFileSync(join(runDir, 'meta.json'), JSON.stringify(meta, null, 2));
@@ -1763,6 +1902,8 @@ async function main() {
   // --max-calls overrides the job's configured budget for one run.
   const modelCallBudget = (job) => {
     if (args['max-calls'] === undefined) return cfg.maxModelCalls[job];
+    // A bare `--max-calls` parses as true, and Number(true) is 1: a one-round run nobody asked for.
+    if (args['max-calls'] === true) fail('--max-calls was given no number; write --max-calls <N>');
     const n = Number(args['max-calls']);
     if (!Number.isInteger(n) || n < 1) fail(`--max-calls must be a whole number of 1 or more, and "${args['max-calls']}" was given`);
     return n;

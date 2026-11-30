@@ -17,7 +17,7 @@ duplicate either here.
 No build, no lint, no dependencies. The runner is stdlib-only Node (ESM, `.mjs`).
 
 ```bash
-node --test run.test.mjs                                         # full suite (~60s, 87 tests)
+node --test run.test.mjs                                         # full suite (~60s, 101 tests)
 node --test --test-name-pattern "write guard" run.test.mjs       # one describe/it by name
 node run.mjs doctor                                              # health check: binary, auth, live model list, resolved paths
 claude plugin validate . --strict                                # manifest check
@@ -114,24 +114,34 @@ the entry defines `auth`), and
 checks them, so a one-off `research --model cursor/<id>` gets no `restricted` warning anywhere.
 Eight are optional:
 
-- `watch(event)` — reads one line of a streaming output format and returns `{sessionId, toolCall,
-  modelCallId, text, keep}`. A provider with it gets the model-call budget, the soft deadline and
-  the salvage turn in `invoke()`; only cursor has it (`--output-format stream-json`). agy's
-  `stream-json` is documented but was never captured here, and codex's item names were not
-  checked, so both run unbounded. `keep` decides what reaches `response.json`: tool results carry
-  whole files, so they are dropped.
+- `watch(event, state)` — reads one line of a streaming output format and returns `{sessionId,
+  toolCall, modelCallId, usage, text, keep}`. `state` is a scratch object that lives for one run.
+  A provider with it gets the model-call budget, the packet's budget note, the soft deadline and
+  the salvage turn in `invoke()`. cursor and agy have it (both `--output-format stream-json`).
+  codex's item names were not checked, so codex runs unbounded. agy needs `state`: its tool steps
+  don't name the response that issued them, and its answer arrives in fragments. agy's `result`
+  usage is cumulative across a resumed conversation, so only per-step usage is summed. Measured on
+  agy 1.5.19 on 2026-11-29. `keep` decides what reaches `response.json`: tool results carry whole
+  files, so they are dropped.
 - `env` — extra environment for runs. cursor sets the undocumented `CURSOR_EMIT_MODEL_CALL_USAGE=1`,
   which emits `usage/model_call` per model call (measured to sum exactly to `result` usage), so a
   stopped run's spend is counted instead of lost.
 - `selfTimeout(timeoutSeconds)` — the CLI's own deadline, so `invoke()` reads a failure at or past
-  it as a timeout (`doNotRerun`). agy has it; its `--print-timeout` sits below the hard kill. The
-  agy side is untested against a real agy.
+  it as a timeout (`doNotRerun`). agy has it; its `--print-timeout` sits after the soft deadline
+  and before the hard kill. Measured on agy 1.5.19: when it fires, agy exits 3 with an empty
+  answer, not a partial one.
 - `homeIsolation` — `{platforms, links}`. `providerHome()` runs the CLI with `HOME` set to
   `<ROOT>/provider-home/<bin>`, holding only symlinks to `links`. cursor-agent reads Claude Code
   skills, plugins, hooks and settings, plus its own rules and MCP config, relative to HOME, with
   no flag to turn that off; measured 2026-11-28, it cut the first message from ~43K to ~21K chars
   on a small repo and dropped the hooks output entirely. Its sign-in is in the macOS keychain, so
-  `Library/Keychains` is the one link. A resumed run reuses the home recorded in its meta.json.
+  `Library/Keychains` is the one link. agy reads its plugins, skills, MCP servers and `GEMINI.md`
+  from `~/.gemini`; measured 2026-11-29, isolation halved a small run's first call (20,271 to
+  10,261 input tokens). agy signed in through the keychain on 1.5.19 but through
+  `.gemini/antigravity-cli/antigravity-oauth-token` on 1.5.20, so it links both, plus
+  `.gemini/antigravity-cli/settings.json`. The settings link is load-bearing: without it the default
+  `toolPermission` let a headless run call no tools and still report SUCCESS. A resumed run
+  reuses the home recorded in its meta.json.
 - `validateModel(model)` — an error string for a model id this CLI cannot run, or null. Checked by
   `configErrors()` and again by `invoke()` before the run directory exists.
 - `auth(run)` — `{ok, raw}` from a cheap sign-in probe, for a CLI whose `listModels` is expensive.

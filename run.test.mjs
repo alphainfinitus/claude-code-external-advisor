@@ -403,6 +403,67 @@ describe('review scope', () => {
     assert.match(packet, /package-lock\.json/);
     assert.match(packet, /drizzle\/meta\/0011_snapshot\.json/);
   });
+
+  it('keeps changes outside the folder when the review starts in a subdirectory', () => {
+    // The exclusion pathspec `.` was read relative to the subdirectory, so once a lockfile changed
+    // the diff shrank to that folder and every change at the root vanished without a note.
+    const home = tmp('home');
+    writeConfig(home, CURSOR_MODELS);
+    const repo = initRepo(tmp('subdir'));
+    mkdirSync(join(repo, 'packages', 'web'), { recursive: true });
+    writeFileSync(join(repo, 'packages', 'web', 'index.js'), 'export const w = 1\n');
+    commit(repo, 'README.md', 'base\n', 'init');
+    git(repo, 'add', '-A');
+    git(repo, 'commit', '-qm', 'web');
+    writeFileSync(join(repo, 'package-lock.json'), `{"marker": "LOCKBODY"}\n`);
+    writeFileSync(join(repo, 'server.js'), 'export const ROOTCHANGE = 1\n');
+    git(repo, 'add', '-A');
+    const bin = stubBin({ 'cursor-agent': AGENT_OK });
+
+    const out = runCli(['review', '--repo', join(repo, 'packages', 'web')], { home, bin });
+
+    assert.equal(out.ok, true, out.error);
+    const packet = readFileSync(out.packetPath, 'utf8');
+    assert.match(packet, /ROOTCHANGE/);
+    assert.doesNotMatch(packet, /LOCKBODY/);
+  });
+
+  it('fails loudly instead of sending an empty diff when too many generated files changed', () => {
+    // Every excluded path was one argument to git diff. Past the argument limit the spawn failed,
+    // git() returned '', and the packet said only generated files had changed.
+    const home = tmp('home');
+    writeConfig(home, CURSOR_MODELS);
+    const repo = initRepo(tmp('e2big'));
+    commit(repo, 'README.md', 'base\n', 'init');
+    // About 5000 paths of about 900 bytes each: several MB of arguments, past ARG_MAX on macOS and Linux.
+    const deep = join('__snapshots__', 'a'.repeat(250), 'b'.repeat(250), 'c'.repeat(250));
+    mkdirSync(join(repo, deep), { recursive: true });
+    for (let i = 0; i < 5000; i++) writeFileSync(join(repo, deep, `${'s'.repeat(120)}-${i}.snap`), `${i}\n`);
+    writeFileSync(join(repo, 'src.js'), 'export const REALCHANGE = 1\n');
+    git(repo, 'add', '-A');
+    const bin = stubBin({ 'cursor-agent': AGENT_OK });
+
+    const out = runCli(['review', '--repo', repo], { home, bin });
+
+    assert.equal(out.ok, false, 'an empty diff must never reach the reviewer');
+    assert.match(out.error, /could not build the review diff/);
+  });
+
+  it('keeps a lockfile in the diff when the repo marks it -linguist-generated', () => {
+    // The attribute only ever added exclusions, so a repo could not ask for go.sum to be reviewed.
+    const home = tmp('home');
+    writeConfig(home, CURSOR_MODELS);
+    const repo = initRepo(tmp('optin'));
+    commit(repo, '.gitattributes', 'package-lock.json -linguist-generated\n', 'init');
+    writeFileSync(join(repo, 'package-lock.json'), `{"marker": "LOCKBODY"}\n`);
+    git(repo, 'add', '-A');
+    const bin = stubBin({ 'cursor-agent': AGENT_OK });
+
+    const out = runCli(['review', '--repo', repo], { home, bin });
+
+    assert.equal(out.ok, true, out.error);
+    assert.match(readFileSync(out.packetPath, 'utf8'), /LOCKBODY/);
+  });
 });
 
 describe('run history', () => {
@@ -1829,6 +1890,69 @@ function cursorStreamStub({ calls = 50, resumeAnswer = 'salvaged answer', resume
     .join('\n');
 }
 
+/**
+ * agy stub that speaks `--output-format stream-json`, the shape measured on agy 1.5.19 on
+ * 2026-11-29: `init` with conversation_id, then `step_update` events. Each tool-calling turn is an
+ * `agent_response` step ending DONE with its own usage, followed by two parallel `tool` steps that
+ * each fire ACTIVE then DONE and do not name that response. The answer arrives as `text_delta`
+ * fragments, then `result`. SIGINT prints an ERROR `result` and exits 1, as the real CLI does.
+ * `--conversation` answers at once: one tool turn reading the wrap-up file, then `resumeAnswer`,
+ * with a `result` usage that is cumulative across the conversation, as the real one is.
+ * `homeLog` records the HOME each agent call saw; `argvLog` records every `-p=` call.
+ */
+function agyStreamStub({ calls = 50, resumeAnswer = 'salvaged answer', homeLog = '', argvLog = '' } = {}) {
+  const c = 'agy-conv-1';
+  const step = (body) => `{"event":"step_update","step_update":{"conversation_id":"${c}",${body}}}`;
+  const usage = (n) =>
+    `"usage":{"input_tokens":${n},"output_tokens":1,"thinking_tokens":0,"cache_read_tokens":0,"total_tokens":${n + 1}}`;
+  const result = (text, n) =>
+    `{"event":"result","result":{"conversation_id":"${c}","status":"SUCCESS","response":"${text}","num_turns":1,${usage(n)}}}`;
+  const lines = (arr) => arr.map((l) => `  echo '${l}'`).join('\n');
+  const interrupted = `{\\"event\\":\\"result\\",\\"result\\":{\\"conversation_id\\":\\"${c}\\",\\"status\\":\\"ERROR\\",\\"response\\":\\"\\",\\"error\\":\\"interrupted\\"}}`;
+  return [
+    `case "$1" in`,
+    `  models) printf 'gemini-3.1-pro-high\\tGemini 3.1 Pro (High)\\n'; exit 0 ;;`,
+    `esac`,
+    `case "$*" in *"-p=/config"*) echo '{"conversation_id":"","status":"SUCCESS","response":"c","command":{"name":"config","data":{"config":{"toolPermission":"always-proceed"}}}}'; exit 0 ;; esac`,
+    homeLog ? `echo "$HOME" >> "${homeLog}"` : '',
+    argvLog ? `echo "$@" >> "${argvLog}"` : '',
+    `trap 'echo "${interrupted}"; echo "error: interrupted" >&2; exit 1' INT`,
+    `echo '{"event":"init","conversation_id":"${c}","init":{"tools":["view_file"],"permission_mode":"always-proceed"}}'`,
+    `case " $* " in *" --conversation "*)`,
+    lines([
+      step('"step_index":90,"state":"DONE","step_type":"user_input"'),
+      step(`"step_index":91,"state":"DONE","step_type":"agent_response",${usage(4)}`),
+      step('"step_index":92,"state":"ACTIVE","step_type":"tool","tool_name":"read_file"'),
+      step('"step_index":92,"state":"DONE","step_type":"tool","tool_name":"read_file","tool_info":{"output":"wrap-up"}'),
+      step('"step_index":93,"state":"ACTIVE","step_type":"agent_response","text_delta":"salvaged "'),
+      step(`"step_index":93,"state":"DONE","step_type":"agent_response","text_delta":"answer",${usage(4)}`),
+      result(resumeAnswer, 9999),
+    ]),
+    `  exit 0 ;;`,
+    `esac`,
+    `echo '${step('"step_index":0,"state":"DONE","step_type":"user_input"')}'`,
+    `i=0; n=1`,
+    `while [ $i -lt ${calls} ]; do`,
+    `  i=$((i+1))`,
+    `  printf '${step(`"step_index":%d,"state":"DONE","step_type":"agent_response",${usage(10)}`)}\\n' $n`,
+    `  for t in 1 2; do`,
+    `    n=$((n+1))`,
+    `    printf '${step('"step_index":%d,"state":"ACTIVE","step_type":"tool","tool_name":"view_file"')}\\n' $n`,
+    `    printf '${step('"step_index":%d,"state":"DONE","step_type":"tool","tool_name":"view_file","tool_info":{"output":"whole file"}')}\\n' $n`,
+    `  done`,
+    `  n=$((n+1))`,
+    `  sleep 0.05`,
+    `done`,
+    `printf '${step('"step_index":%d,"state":"ACTIVE","step_type":"agent_response","text_delta":"natural "')}\\n' $n`,
+    `printf '${step(`"step_index":%d,"state":"DONE","step_type":"agent_response","text_delta":"answer",${usage(10)}`)}\\n' $n`,
+    `echo '${result('natural answer', 10)}'`,
+  ]
+    .filter(Boolean)
+    .join('\n');
+}
+
+const AGY_REVIEW = { models: { review: 'agy/gemini-3.1-pro-high' } };
+
 function reviewRepo(name) {
   const repo = initRepo(tmp(name));
   commit(repo, 'README.md', 'base\n', 'init');
@@ -1911,36 +2035,119 @@ describe('model-call budget', () => {
   });
 
   it('marks an agy run that gave up at its own deadline as not to be re-run', () => {
-    // agy reports its own timeout as an ordinary error, which read as "try again".
+    // agy reports its own timeout as an ordinary error, which read as "try again". With --timeout 2
+    // agy's print-timeout is 1s and the runner's soft stop 1.5s, so here agy's own deadline is
+    // what ends the run (an earlier version of this test was ended by the soft stop instead).
     const home = tmp('home');
     writeConfig(home, { models: { review: 'agy/gemini-3.1-pro-high' } });
     const slow = [
       `case "$1" in models) printf 'gemini-3.1-pro-high\\tGemini\\n'; exit 0 ;; esac`,
       `case "$*" in *"-p=/config"*) echo '{"conversation_id":"","status":"SUCCESS","response":"c","command":{"name":"config","data":{"config":{}}}}'; exit 0 ;; esac`,
-      `sleep 3`,
-      `echo '{"conversation_id":"agy-1","status":"ERROR","error":"print timeout reached"}'`,
-      `exit 1`,
+      `echo '{"event":"init","conversation_id":"agy-1","init":{"tools":[]}}'`,
+      `sleep 1`,
+      `echo '{"event":"result","result":{"conversation_id":"agy-1","status":"ERROR","response":"","error":"print timeout after 1s with the turn still in progress; the response is partial","finished_reason":"print_timeout"}}'`,
+      `exit 3`,
     ].join('\n');
     const bin = stubBin({ agy: slow });
 
-    const out = runCli(['review', '--repo', reviewRepo('agyself'), '--timeout', '4'], { home, bin });
+    const out = runCli(['review', '--repo', reviewRepo('agyself'), '--timeout', '2'], { home, bin });
 
     assert.equal(out.ok, false);
     assert.equal(out.doNotRerun, true);
-    assert.match(out.error, /own 3s deadline/);
+    assert.equal(out.budget.stoppedBy, null, 'the runner must not have stopped it');
+    assert.match(out.error, /own 1s deadline/);
+  });
+
+  it("does not blame agy's own deadline for a run the soft stop ended", () => {
+    // selfTimedOut read only the clock: a soft stop at 6s plus a slow exit passed 95% of agy's 7s
+    // print-timeout, and the error named a deadline that never fired.
+    const home = tmp('home');
+    writeConfig(home, { models: { review: 'agy/gemini-3.1-pro-high' } });
+    const slowExit = [
+      `case "$1" in models) printf 'gemini-3.1-pro-high\\tGemini\\n'; exit 0 ;; esac`,
+      `trap 'sleep 1; echo "{\\"event\\":\\"result\\",\\"result\\":{\\"status\\":\\"ERROR\\",\\"response\\":\\"\\",\\"error\\":\\"interrupted\\"}}"; exit 1' INT`,
+      `while :; do sleep 0.1; done`,
+    ].join('\n');
+    const bin = stubBin({ agy: slowExit });
+
+    const out = runCli(['review', '--repo', reviewRepo('agysoftstop'), '--timeout', '8'], { home, bin });
+
+    assert.equal(out.ok, false);
+    assert.equal(out.budget.stoppedBy, 'deadline');
+    assert.equal(out.doNotRerun, true);
+    assert.doesNotMatch(out.error, /own \d+s deadline/);
   });
 
   it('tells only an enforcing provider that its run will be stopped', () => {
-    // agy has no watchdog, so a note saying "this run is stopped after N rounds" would be untrue
+    // codex has no watchdog, so a note saying "this run is stopped after N rounds" would be untrue
     // there, and the wording measurably changes how much a model reads.
     const home = tmp('home');
-    writeConfig(home, { models: { review: 'agy/gemini-3.1-pro-high' } });
-    const bin = stubBin({ agy: agyStub() });
+    writeConfig(home, { models: { review: 'codex/gpt-5.6-terra:xhigh' } });
+    const bin = stubBin({ codex: codexStub() });
 
-    const out = runCli(['review', '--repo', reviewRepo('agynote')], { home, bin });
+    const out = runCli(['review', '--repo', reviewRepo('codexnote')], { home, bin });
 
     assert.equal(out.ok, true, out.error);
     assert.doesNotMatch(readFileSync(out.packetPath, 'utf8'), /Budget for this run/);
+  });
+
+  it('refuses a bare --max-calls instead of reading it as a budget of one', () => {
+    // A flag with no value parses as true, and Number(true) is 1, which passed the check.
+    const home = tmp('home');
+    writeConfig(home, CURSOR_MODELS);
+    const bin = stubBin({ 'cursor-agent': cursorStreamStub() });
+
+    const out = runCli(['review', '--repo', reviewRepo('barecalls'), '--max-calls'], { home, bin });
+
+    assert.equal(out.ok, false);
+    assert.match(out.error, /--max-calls was given no number/);
+  });
+
+  it('does not mark a finished run as stopped when its last line has no newline', () => {
+    // The trailing line was read after the timers were cleared; at the budget edge it set
+    // stoppedBy and new kill timers on a child that had already exited.
+    const home = tmp('home');
+    writeConfig(home, CURSOR_MODELS);
+    const tool = (m) =>
+      `{"type":"tool_call","subtype":"started","call_id":"0_tool_${m}","model_call_id":"${m}","session_id":"sess-1"}`;
+    const trailing = [
+      `case "$1" in --list-models) printf 'm1 - M1\\n'; exit 0 ;; esac`,
+      `echo '{"type":"system","subtype":"init","session_id":"sess-1"}'`,
+      `echo '${tool('m1')}'`,
+      `echo '{"type":"result","is_error":false,"session_id":"sess-1","result":"done"}'`,
+      `printf '%s' '${tool('m2')}'`,
+    ].join('\n');
+    const bin = stubBin({ 'cursor-agent': trailing });
+    const started = Date.now();
+
+    const out = runCli(['review', '--repo', reviewRepo('trailing'), '--max-calls', '1'], { home, bin });
+
+    assert.equal(out.ok, true, out.error);
+    assert.equal(out.budget.stoppedBy, null);
+    assert.notEqual(out.doNotRerun, true);
+    assert.ok(Date.now() - started < 8000, 'stale kill timers held the runner open');
+  });
+
+  it('keeps the stopped run and its wrap-up in separate records, timed from the real start', () => {
+    // response.json held only the wrap-up, so the stopped run's investigation was lost, and
+    // startedAt was late by the length of the wrap-up.
+    const home = tmp('home');
+    writeConfig(home, CURSOR_MODELS);
+    const bin = stubBin({ 'cursor-agent': cursorStreamStub() });
+    const before = Date.now();
+
+    const out = runCli(['review', '--repo', reviewRepo('records'), '--max-calls', '3'], { home, bin });
+
+    assert.equal(out.ok, true, out.error);
+    assert.equal(out.budget.salvaged, true);
+    const main = readFileSync(join(out.runDir, 'response.json'), 'utf8');
+    assert.match(main, /"subtype":"init"/);
+    assert.doesNotMatch(main, /salvaged answer/, 'response.json must hold the stopped run, not the wrap-up');
+    assert.match(readFileSync(join(out.runDir, 'wrap-up-response.json'), 'utf8'), /salvaged answer/);
+    const meta = JSON.parse(readFileSync(join(out.runDir, 'meta.json'), 'utf8'));
+    assert.equal(meta.elapsedMs, out.elapsedMs);
+    assert.ok(Date.parse(meta.startedAt) >= before - 1000 && Date.parse(meta.startedAt) <= Date.now());
+    assert.ok(Date.parse(meta.startedAt) + meta.elapsedMs <= Date.now() + 1000, 'startedAt is too late');
   });
 
   it('refuses a model-call budget given as a list', () => {
@@ -2010,7 +2217,144 @@ describe('model-call budget', () => {
   });
 });
 
+describe('agy model-call budget', () => {
+  it('stops an agy run at its budget and asks the same conversation for its answer', () => {
+    // agy ran with no ceiling at all: its json output arrived only at exit, so nothing could count.
+    const home = tmp('home');
+    writeConfig(home, AGY_REVIEW);
+    const log = join(tmp('argv'), 'argv.log');
+    const bin = stubBin({ agy: agyStreamStub({ argvLog: log }) });
+
+    const out = runCli(['review', '--repo', reviewRepo('agybudget'), '--max-calls', '3'], { home, bin });
+
+    assert.equal(out.ok, true, out.error);
+    assert.equal(out.result, 'salvaged answer');
+    assert.equal(out.budget.stoppedBy, 'budget');
+    assert.equal(out.budget.salvaged, true);
+    assert.equal(out.doNotRerun, true);
+    // The wrap-up rides on a file path, resumes the same conversation, and re-sends plan mode.
+    const wrap = readFileSync(log, 'utf8').trim().split('\n').pop();
+    assert.match(wrap, /--conversation agy-conv-1/);
+    assert.match(wrap, /wrap-up\.md/);
+    assert.match(wrap, /--mode plan/);
+  });
+
+  it('lets an agy run that answers exactly at its budget finish', () => {
+    // The answering response has usage of its own but calls no tools; counting it would stop a
+    // run while it delivers the answer.
+    const home = tmp('home');
+    writeConfig(home, AGY_REVIEW);
+    const bin = stubBin({ agy: agyStreamStub({ calls: 3 }) });
+
+    const out = runCli(['review', '--repo', reviewRepo('agyatcap'), '--max-calls', '3'], { home, bin });
+
+    assert.equal(out.ok, true, out.error);
+    assert.equal(out.result, 'natural answer');
+    assert.equal(out.budget.stoppedBy, null);
+    assert.equal(out.budget.modelCalls, 3, 'two parallel tool steps after one response are one call');
+    assert.notEqual(out.doNotRerun, true);
+  });
+
+  it('sums per-step usage for a salvaged agy run instead of the cumulative result usage', () => {
+    // A resumed conversation's `result` usage covers the whole conversation, so adding it to what
+    // the stopped run streamed counts the stopped part twice.
+    const home = tmp('home');
+    writeConfig(home, AGY_REVIEW);
+    const bin = stubBin({ agy: agyStreamStub() });
+
+    const out = runCli(['review', '--repo', reviewRepo('agyusage'), '--max-calls', '3'], { home, bin });
+
+    assert.equal(out.ok, true, out.error);
+    // At least 4 stopped-run responses at 10 and 2 wrap-up responses at 4; the stub's cumulative
+    // result claims 9999.
+    assert.ok(out.usage.input_tokens >= 48 && out.usage.input_tokens < 1000, JSON.stringify(out.usage));
+    assert.notEqual(out.usagePartial, true);
+  });
+
+  it('reports a stopped agy resume that landed in a new conversation instead of wrapping it up', () => {
+    // agy starts a new conversation for an unknown id and exits 0. The wrap-up then resumed that
+    // new conversation and checked it against itself, so the run came back ok with no history.
+    const home = tmp('home');
+    writeConfig(home, AGY_REVIEW);
+    const log = join(tmp('argv'), 'argv.log');
+    const st = (c, body) => `{"event":"step_update","step_update":{"conversation_id":"${c}",${body}}}`;
+    const stub = [
+      `case "$1" in models) printf 'gemini-3.1-pro-high\\tG\\n'; exit 0 ;; esac`,
+      `case "$*" in *"-p=/config"*) echo '{"conversation_id":"","status":"SUCCESS","response":"c","command":{"name":"config","data":{"config":{}}}}'; exit 0 ;; esac`,
+      `echo "$@" >> "${log}"`,
+      `case " $* " in *" --conversation "*) ;; *)`,
+      `  echo '{"event":"init","conversation_id":"agy-conv-1","init":{}}'`,
+      `  echo '{"event":"result","result":{"conversation_id":"agy-conv-1","status":"SUCCESS","response":"first"}}'; exit 0 ;;`,
+      `esac`,
+      `trap 'echo "{\\"event\\":\\"result\\",\\"result\\":{\\"conversation_id\\":\\"agy-new\\",\\"status\\":\\"ERROR\\",\\"response\\":\\"\\",\\"error\\":\\"interrupted\\"}}"; exit 1' INT`,
+      `echo '{"event":"init","conversation_id":"agy-new","init":{}}'`,
+      `n=0; while [ $n -lt 100 ]; do`,
+      `  n=$((n+1)); printf '${st('agy-new', '"step_index":%d,"state":"DONE","step_type":"agent_response"')}\\n' $n`,
+      `  n=$((n+1)); printf '${st('agy-new', '"step_index":%d,"state":"ACTIVE","step_type":"tool","tool_name":"view_file"')}\\n' $n`,
+      `  sleep 0.05`,
+      `done`,
+    ].join('\n');
+    const bin = stubBin({ agy: stub });
+    const repo = reviewRepo('agywrongconv');
+    const first = runCli(['review', '--repo', repo], { home, bin });
+    assert.equal(first.sessionId, 'agy-conv-1', first.error);
+
+    const out = runCli(['resume', '--repo', repo, '--session', 'agy-conv-1', '--message', 'and?', '--max-calls', '2'], {
+      home,
+      bin,
+    });
+
+    assert.equal(out.ok, false);
+    assert.match(out.error, /was not resumed/);
+    const resumes = readFileSync(log, 'utf8').trim().split('\n').filter((l) => l.includes('--conversation'));
+    assert.equal(resumes.length, 1, 'no wrap-up turn');
+  });
+
+  it('puts agy print-timeout after the soft deadline and before the hard kill', () => {
+    // Both sat at three quarters of a short timeout, so agy's own deadline could fire first and
+    // return an empty answer with no wrap-up turn.
+    const home = tmp('home');
+    writeConfig(home, AGY_REVIEW);
+    const log = join(tmp('argv'), 'argv.log');
+    const bin = stubBin({ agy: agyStub({ argvLog: log }) });
+
+    const out = runCli(['review', '--repo', reviewRepo('agyshort'), '--timeout', '40'], { home, bin });
+
+    assert.equal(out.ok, true, out.error);
+    const run = readFileSync(log, 'utf8').trim().split('\n').filter((l) => !l.includes('-p=/config')).pop();
+    const printTimeout = Number(run.match(/--print-timeout (\d+)s/)[1]);
+    // Soft deadline: 40 - min(120, 40 * 0.25) = 30s.
+    assert.ok(printTimeout > 30 && printTimeout < 40, `print-timeout ${printTimeout}s`);
+  });
+});
+
 describe('provider home isolation', () => {
+  it('runs agy with an isolated home that links only the keychain and its settings file', () => {
+    // agy loaded the user's plugins, skills, MCP servers and GEMINI.md into every call: half of a
+    // small run's first call. Without settings.json the default toolPermission let a headless run
+    // call no tools and still report SUCCESS, so that link is load-bearing.
+    const home = tmp('home');
+    writeConfig(home, AGY_REVIEW);
+    const homeLog = join(tmp('homelog'), 'home.log');
+    const bin = stubBin({ agy: agyStreamStub({ calls: 1, homeLog }) });
+
+    const out = runCli(['review', '--repo', reviewRepo('agyiso')], { home, bin });
+
+    assert.equal(out.ok, true, out.error);
+    const seen = readFileSync(homeLog, 'utf8').trim().split('\n').pop();
+    if (process.platform === 'darwin') {
+      assert.equal(out.isolated, true);
+      assert.equal(seen, join(home, 'provider-home', 'agy'));
+      assert.ok(lstatSync(join(seen, 'Library', 'Keychains')).isSymbolicLink());
+      // agy 1.5.20 signs in from this file, not the keychain: without it isolated runs fell back.
+      assert.ok(lstatSync(join(seen, '.gemini', 'antigravity-cli', 'antigravity-oauth-token')).isSymbolicLink());
+      assert.ok(lstatSync(join(seen, '.gemini', 'antigravity-cli', 'settings.json')).isSymbolicLink());
+    } else {
+      assert.equal(out.isolated, false);
+      assert.notEqual(seen, join(home, 'provider-home', 'agy'));
+    }
+  });
+
   it('runs cursor with an isolated home that links only the keychain', () => {
     // cursor-agent loaded 103 Claude Code skill descriptions, plugin hooks and user rules into
     // every model call: about 31K tokens re-sent per call, none of it useful to a reviewer.
@@ -2045,6 +2389,22 @@ describe('provider home isolation', () => {
     assert.equal(out.ok, true, out.error);
     assert.equal(out.isolated, false);
     if (process.platform === 'darwin') assert.match(out.warnings.join('\n'), /isolated home/);
+  });
+
+  it('warns when the isolated home cannot be set up, instead of silently using the real one', () => {
+    // A failure creating the links fell back to the real home with no warning at all.
+    const home = tmp('home');
+    writeConfig(home, CURSOR_MODELS);
+    // A file where the provider-home directory should be makes every link fail.
+    writeFileSync(join(home, 'provider-home'), 'not a directory\n');
+    const bin = stubBin({ 'cursor-agent': cursorStreamStub({ calls: 1 }) });
+
+    const out = runCli(['review', '--repo', reviewRepo('isobroken')], { home, bin });
+
+    assert.equal(out.ok, true, out.error);
+    assert.equal(out.isolated, false);
+    if (process.platform === 'darwin') assert.match((out.warnings || []).join('\n'), /could not set up its isolated home/);
+    else assert.equal(out.warnings, undefined);
   });
 
   it('resumes an isolated run inside the same isolated home', () => {

@@ -76,6 +76,9 @@ interactively rather than making the user edit JSON:
      below the top one when the live list has no `high` for that model. The tiers are not the same on every model: as of 2026-09-06
      `gpt-5.6-terra` listed an `ultra` tier the others did not. Read the live list, not this
      sentence.
+   - **On `agy` the effort is part of the model id**, like `gemini-4-neon-high`. Pick the id with
+     the effort you want. agy's `--effort` flag is not needed, and it is refused next to an id
+     that already carries an effort (measured on agy 1.5.19, 2026-11-29).
    - **Sort the options newest first.** After the recommended one, offer one cheaper or faster
      option and one from a different lineage.
    - **The question text explains what that job does**, in plain words. Most people do not
