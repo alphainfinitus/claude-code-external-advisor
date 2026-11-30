@@ -60,6 +60,6 @@ jobs:
       - run: npm install -g @anthropic-ai/claude-code
 
       # Validate the directory, not .claude-plugin/plugin.json. With both manifests present this
-      # runs as a marketplace check, which still reaches plugin.json through the entry but skips
-      # the plugin-root CLAUDE.md warning that would otherwise fail --strict.
+      # runs as a marketplace check, which still reaches plugin.json through the entry. The repo's
+      # CLAUDE.md sits in .claude/, because a plugin-root CLAUDE.md warns and fails --strict.
       - run: claude plugin validate . --strict

@@ -64,16 +64,21 @@ interactively rather than making the user edit JSON:
    - If more than one provider is installed and authenticated, ask **which provider first**, then
      the model. If only one is, go straight to the model.
    - 200+ model ids is not a menu. Offer 3-4 curated options per job.
-   - **Recommend the newest model at its highest effort tier.** Newest means the highest
-     version number in the live list. Ignore tier names: a 3.8 Flash beats a 3.1 Pro, and Sol
+   - **Recommend the newest model at `high` effort, not its highest tier.** The tiers above
+     `high` (`max`, `xhigh`, `ultra`) cost much more per run, for small or mixed gains, and they
+     make runs slower and more likely to hit the timeout. Offer one of them only when the user
+     asks for the strongest setting. Newest means the highest version number in the live list. Ignore tier names: a 3.8 Flash beats a 3.1 Pro, and Sol
      5.6 beats Codex 5.3. A name like "Pro" or "Codex" says nothing about quality.
    - **On `codex` the offered ids usually end in `:<effort>`**, like `gpt-5.6-terra:xhigh`. That
      suffix is the reasoning effort, and `doctor` lists one entry per model-and-effort pair. A
      model that offers no efforts is listed bare, with no suffix; that id is fine as-is and runs
-     at codex's default effort. The rule above then means picking the highest effort the live list
-     shows for that model. The tiers are not the same on every model: as of 2026-09-06
+     at codex's default effort. The rule above then means picking `high`, or the nearest tier
+     below the top one when the live list has no `high` for that model. The tiers are not the same on every model: as of 2026-09-06
      `gpt-5.6-terra` listed an `ultra` tier the others did not. Read the live list, not this
      sentence.
+   - **On `agy` the effort is part of the model id**, like `gemini-4-neon-high`. Pick the id with
+     the effort you want. agy's `--effort` flag is not needed, and it is refused next to an id
+     that already carries an effort (measured on agy 1.5.19, 2026-11-29).
    - **Sort the options newest first.** After the recommended one, offer one cheaper or faster
      option and one from a different lineage.
    - **The question text explains what that job does**, in plain words. Most people do not
