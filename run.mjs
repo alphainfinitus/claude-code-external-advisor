@@ -1520,6 +1520,13 @@ async function invoke({
   // has a cheaper way to ask than its listModels, which on codex fetches the whole catalogue.
   const warnings = [];
   let home = providerHome(p, cfg, preferIsolated);
+  // A resumed isolated run cannot use the real home: its session only exists in the isolated one.
+  if (preferIsolated === true && !home.isolated) {
+    const isoHome = join(ROOT, 'provider-home', p.bin);
+    fail(
+      `this session lives in the isolated home ${isoHome}, which could not be set up (${home.failed || `isolation is not supported on ${process.platform}`}), so it cannot be resumed`,
+    );
+  }
   if (home.failed) {
     warnings.push(
       `${p.bin} could not set up its isolated home (${home.failed}), so this run used your real home and loaded your skills, rules, hooks and MCP servers into every call.`,
@@ -1660,7 +1667,9 @@ async function invoke({
     for (const u of streamed) for (const [k, v] of Object.entries(u)) sum[k] = (sum[k] || 0) + v;
     envelope.usage = sum;
   }
-  const usagePartial = streamed.length ? false : Boolean(res.stoppedBy || res.timedOut);
+  // A stopped or killed run's usage is a floor even when streamed: the call in flight at the stop
+  // never reports, so its tokens are spent but not counted.
+  const usagePartial = Boolean(res.stoppedBy || res.timedOut);
   // A provider that gives up at its own deadline reports a plain error; it still spent the run.
   // A run the runner itself stopped or killed did not reach that deadline, whatever the clock says.
   const selfTimedOut = Boolean(
@@ -1703,7 +1712,8 @@ async function invoke({
     changedRoots,
     sessionId,
     // Summed from per-call events when the provider streams them, so a stopped run's part counts
-    // too, except the call in flight at the stop. `usagePartial` marks a run where it could not be.
+    // too, except the call in flight at the stop. `usagePartial` marks any stopped or timed-out
+    // run, whose usage is therefore a floor.
     usage: envelope.usage || null,
     usagePartial,
     isolated: home.isolated,

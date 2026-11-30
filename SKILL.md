@@ -400,8 +400,8 @@ session once for its answer so far, and `salvaged: true` means that answer is `r
 when you relay it, since the model says what it did not get to check. `doNotRerun: true` marks
 any stopped or timed-out run, including an agy run that gave up at its own deadline. On cursor
 and agy `usage` is summed from per-call events, so it covers the stopped part too, except the one
-call that was in flight when the run was stopped; `usagePartial: true`
-means it could not be, and covers only part of what the run spent. A run that ended with no answer may carry `lastAssistantText`. `warnings` lists
+call that was in flight when the run was stopped. `usagePartial: true` marks any stopped or
+timed-out run: its `usage` is a floor, not the full spend. A run that ended with no answer may carry `lastAssistantText`. `warnings` lists
 anything the user should know, such as an isolated sign-in that fell back to the real home.
 
 `codex` runs have no enforced budget yet, so nothing stops them early and their packets carry no
@@ -489,7 +489,7 @@ be edited further without its status line moving. Git-ignored files are out of s
 guard, untracked-only reviews, run-history isolation, both PR base-ref failures, config resolution,
 all three providers end to end, the research verb's argument rules and scratch cleanup, the
 model-call budget, its salvage turn and its usage, and the isolated provider home.
-101 tests. The suite stubs `gh`, `cursor-agent`, `agy` and `codex` on PATH, so it needs
+103 tests. The suite stubs `gh`, `cursor-agent`, `agy` and `codex` on PATH, so it needs
 no network and no account with any vendor. Run it after a Cursor, Antigravity or Codex CLI upgrade,
 alongside re-checking what `--mode ask`, `--mode plan` and `-s read-only` actually block.
 

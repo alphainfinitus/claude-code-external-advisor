@@ -2004,6 +2004,20 @@ describe('model-call budget', () => {
     assert.equal(out.ok, true, out.error);
     // At least the 3 budgeted calls at 10 input tokens each, all streamed before the stop.
     assert.ok(out.usage.inputTokens >= 30, JSON.stringify(out.usage));
+    // Still a floor: the call in flight at the stop never reports its usage.
+    assert.equal(out.usagePartial, true);
+  });
+
+  it('does not mark an uninterrupted streamed run as partial usage', () => {
+    // usagePartial means "this is a floor"; a run that finished by itself reported every call.
+    const home = tmp('home');
+    writeConfig(home, CURSOR_MODELS);
+    const bin = stubBin({ 'cursor-agent': cursorStreamStub() });
+
+    const out = runCli(['review', '--repo', reviewRepo('fullusage'), '--max-calls', '50'], { home, bin });
+
+    assert.equal(out.ok, true, out.error);
+    assert.equal(out.budget.stoppedBy, null);
     assert.notEqual(out.usagePartial, true);
   });
 
@@ -2268,7 +2282,7 @@ describe('agy model-call budget', () => {
     // At least 4 stopped-run responses at 10 and 2 wrap-up responses at 4; the stub's cumulative
     // result claims 9999.
     assert.ok(out.usage.input_tokens >= 48 && out.usage.input_tokens < 1000, JSON.stringify(out.usage));
-    assert.notEqual(out.usagePartial, true);
+    assert.equal(out.usagePartial, true);
   });
 
   it('reports a stopped agy resume that landed in a new conversation instead of wrapping it up', () => {
@@ -2422,5 +2436,29 @@ describe('provider home isolation', () => {
     assert.equal(out.ok, true, out.error);
     const lines = readFileSync(homeLog, 'utf8').trim().split('\n');
     assert.equal(lines[lines.length - 1], lines[0]);
+  });
+
+  it('refuses to resume an isolated run when its isolated home cannot be set up', () => {
+    // The fallback to the real home is for new runs only: a resumed isolated session exists only
+    // in its isolated home, so falling back would load the user's setup and still not find it.
+    if (process.platform !== 'darwin') return;
+    const home = tmp('home');
+    writeConfig(home, CURSOR_MODELS);
+    const homeLog = join(tmp('homelog'), 'home.log');
+    const bin = stubBin({ 'cursor-agent': cursorStreamStub({ calls: 1, homeLog }) });
+    const repo = reviewRepo('isoresumebroken');
+    const first = runCli(['review', '--repo', repo], { home, bin });
+    assert.equal(first.ok, true, first.error);
+    assert.equal(first.isolated, true);
+    const isoHome = join(home, 'provider-home', 'cursor-agent');
+    rmSync(isoHome, { recursive: true, force: true });
+    writeFileSync(isoHome, 'not a directory\n');
+
+    const out = runCli(['resume', '--repo', repo, '--session', 'sess-1', '--message', 'and?'], { home, bin });
+
+    assert.equal(out.ok, false);
+    assert.match(out.error, /lives in the isolated home .*could not be set up/);
+    // Only the first run spawned a turn; the resume stopped before any provider run.
+    assert.equal(readFileSync(homeLog, 'utf8').trim().split('\n').length, 1);
   });
 });
