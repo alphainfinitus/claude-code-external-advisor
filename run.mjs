@@ -193,10 +193,10 @@ function agyPrintTimeout(timeoutSeconds) {
  * Provider adapters. This table is the only place that knows a CLI's flags or output format.
  * `buildArgs` must produce a read-only invocation, and it returns the FULL argv including the
  * prompt, because the CLIs disagree about where the prompt goes. `readOnlyStrength` says how
- * strong that guard is: "dispatch" means the CLI refuses the tool call, "prompt" means the model
- * is only told not to write. `webAccess` says how much of the web that CLI reached when it was
- * last tried: "full" means both web search and URL fetch worked, "restricted" means at least one
- * of them is limited or was never proven, and `webNote` carries the detail with the date. Both are
+ * strong that guard is: "dispatch" means the CLI refuses the tool call or never offers the tool,
+ * "prompt" means the model is only told not to write. `webAccess` says how much of the web that
+ * CLI reached when it was last tried: "full" means both web search and URL fetch worked,
+ * "restricted" means at least one of them is limited or was never proven, and `webNote` carries the detail with the date. Both are
  * measurements of what the CLI did, not vendor policy, so re-measure after a CLI upgrade. They are
  * declared per CLI and never inferred, because `research` runs on whichever provider its job is
  * configured with and setup has to say what that CLI can reach before someone picks it.
@@ -566,12 +566,12 @@ const PROVIDERS = {
         else for (const e of levels) models.push([`${m.slug}:${e}`, `${label} (${e})`]);
       }
       // `raw` is summarised, not verbatim: each catalogue entry carries the model's full system
-      // prompt, so the real stdout is a quarter of a megabyte. The other two providers print a
-      // line per model, and `raw` on success is only ever read by a human, so match them.
+      // prompt, so the real stdout is a quarter of a megabyte. cursor and agy print a line
+      // per model, and `raw` on success is only ever read by a human, so match them.
       const raw = models.map(([id, label]) => `${id}\t${label}`).join('\n');
       return { ok: true, models, raw };
     },
-    // --json prints one JSON event per line. Unparseable lines are skipped, as with the other two.
+    // --json prints one JSON event per line. Unparseable lines are skipped, as on every provider.
     parse(stdout) {
       let sawObject = false;
       let sessionId = null;

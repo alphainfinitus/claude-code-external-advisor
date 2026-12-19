@@ -70,9 +70,15 @@ interactively rather than making the user edit JSON:
    - **Recommend a non-Claude model for `review`, `consult` and `advise`** when one is available.
      On any provider, `claude-*` models share Claude's blind spots. A Claude pick is still fine if
      the user wants it.
-   - **For `advise`, offer Fable on `claude` next to the newest non-Claude model.** Put both in one
-     question instead of asking for the provider first. The non-Claude one stays the recommended
-     option. Fable's draw is strength: it can check work a smaller Claude model did.
+   - **For `advise`, when a non-Claude provider is signed in, skip the provider question.** Ask one
+     question with these options:
+     - the newest non-Claude model of each signed-in non-Claude provider, one per provider;
+     - Fable on `claude`, if `claude` is signed in. Its draw is strength: it can check work a smaller
+       Claude model did.
+
+     If there is room left, add from the usual mix below, up to four options. Recommend the newest
+     non-Claude model of the provider that `review` uses. If that provider is `claude`, or is not
+     signed in, use the first signed-in one of `codex`, `cursor`, `agy` instead.
    - **Before the user picks Fable for any job, say two things.** On some plans it bills usage
      credits, and these runs do not ask first. Anthropic keeps Fable prompts for 30 days.
    - **Never offer `claude-fable-*` on `cursor` or `agy`**, for any job. Cursor flags it NO ZDR,
@@ -84,8 +90,10 @@ interactively rather than making the user edit JSON:
      asks for the strongest setting. Newest means the highest version number in the live list. Ignore tier names: a 3.8 Flash beats a 3.1 Pro, and Sol
      5.6 beats Codex 5.3. A name like "Pro" or "Codex" says nothing about quality.
      Claude is the exception, because its families differ in strength: Fable, then Opus, then
-     Sonnet, then Haiku. Compare Claude version numbers inside one family only. When `claude` is the
-     only provider, recommend the newest Opus and offer Fable as the stronger option.
+     Sonnet, then Haiku. Compare Claude version numbers inside one family only.
+   - **Whenever the pick is on `claude`, for any job, recommend the newest Opus** and offer Fable as
+     the stronger option, because Fable may cost extra. The `advise` rule above comes first when a
+     non-Claude provider is signed in.
    - **On `codex` the offered ids usually end in `:<effort>`**, like `gpt-5.6-terra:xhigh`. That
      suffix is the reasoning effort, and `doctor` lists one entry per model-and-effort pair. A
      model that offers no efforts is listed bare, with no suffix; that id is fine as-is and runs
