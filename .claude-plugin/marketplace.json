@@ -8,7 +8,7 @@
     {
       "name": "external-advisor",
       "source": "./",
-      "description": "Get a second opinion from a non-Claude model through the Cursor, Antigravity or OpenAI Codex CLI, without leaving Claude Code."
+      "description": "Get a second opinion from another AI model, or a stronger Claude, through Claude Code, Cursor, Antigravity or Codex."
     }
   ]
 }

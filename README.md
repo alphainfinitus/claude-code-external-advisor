@@ -1,10 +1,14 @@
 # external-advisor
 
-A Claude Code plugin that gets a second opinion from a non-Claude model, such as GPT, Gemini, Grok or Composer.
-It works through the [Cursor](https://cursor.com/docs/cli/overview), [Antigravity](https://antigravity.google/docs/cli) or [Codex](https://github.com/openai/codex) CLI.
+A Claude Code plugin that gets a second opinion from another AI model, such as GPT, Gemini, Grok or Composer, or from a stronger Claude.
+It works with Claude Code alone. The [Cursor](https://cursor.com/docs/cli/overview), [Antigravity](https://antigravity.google/docs/cli) and [Codex](https://github.com/openai/codex) CLIs are optional.
 
-**Why:** Claude reviewing Claude's work shares Claude's blind spots.
-A different model never saw Claude's reasoning, so it has no reason to be convinced by it.
+**Why:** there are two reasons to ask.
+
+- **A different model.** Claude reviewing Claude's work shares Claude's blind spots. Another company's model has different ones.
+- **A stronger model.** For example, Fable can check work that Opus did.
+
+Either way, the advisor never saw Claude's private reasoning, so it has no reason to be convinced by it.
 
 https://github.com/user-attachments/assets/174b0963-3ea3-4bc3-879c-5e68ace08b8b
 
@@ -12,7 +16,7 @@ https://github.com/user-attachments/assets/174b0963-3ea3-4bc3-879c-5e68ace08b8b
 
 Four modes. Claude picks one from how you ask.
 
-| Mode | What you get | What the other model sees |
+| Mode | What you get | What the advisor sees |
 |---|---|---|
 | `advise` | A critique of the work Claude just did | Your current session |
 | `review` | A fresh-eyes review of a diff, branch or GitHub PR | The diff and the repo, not your chat |
@@ -25,9 +29,9 @@ Each mode can use its own provider and model.
 
 You need:
 
-- [Claude Code](https://claude.com/claude-code)
+- [Claude Code](https://claude.com/claude-code), signed in. It can be the advisor too, so it is enough on its own.
 - Node, any recent version
-- One provider CLI, signed in:
+- Optional, for models from other companies, any of these:
   - [Cursor CLI](https://cursor.com/docs/cli/overview), with a Cursor subscription
   - [Antigravity CLI](https://antigravity.google/docs/cli) (`agy`), with a Google sign-in
   - [Codex CLI](https://github.com/openai/codex) (`codex`), with an OpenAI or ChatGPT sign-in
@@ -42,7 +46,7 @@ Then:
    /plugin install external-advisor@alphainfinitus
    ```
 
-2. Install a provider CLI and sign in. One is enough.
+2. Optional: install another provider CLI and sign in. Another company's model gives a more independent review.
 
    ```bash
    # Cursor
@@ -73,6 +77,7 @@ Ask in plain words. Claude picks the mode.
 review PR 1234 with the external advisor
 sanity-check my approach, use external-advisor
 what would GPT say about this design?
+ask Fable to check my plan, use external-advisor
 review this diff using grok
 research what changed in the Antigravity CLI this month
 ```
@@ -82,10 +87,13 @@ research what changed in the Antigravity CLI this month
 
 ## Limits
 
-- The other model runs in its CLI's read-only mode. That is the vendor's own guard, not a security boundary.
+- The advisor runs read-only, using its own CLI's guard. That is not a security boundary.
+- Advisors can use the web. Text hidden in code someone else wrote could trick one into sending project content to a website. A Claude advisor can't change files or run commands, and it reads only your project (or the PR's copy) and its own run folder.
 - The plugin checks your repo before and after each run. If any file changed, the run fails, even if you made the change.
 - Runs usually take 2 to 10 minutes.
-- Usage bills your own Cursor, Google or OpenAI account, and the cost is mostly the other agent's own back-and-forth: every model call re-sends everything it has read so far. On Cursor and Antigravity each run is capped at a number of model calls (12 for a review), then asked for its answer. On macOS both also run in their own home folder by default, so your own skills, plugins, hooks, rules and MCP servers are not loaded. `"isolateProviderHome": false` in the config turns that off. If the isolated home can't be set up, or sign-in fails there, the run uses your normal setup and says so in `warnings`. Codex has no cap yet.
+- Usage bills your own account. Claude runs count against your Claude plan, and on some plans Fable bills usage credits without asking first.
+- The cost is mostly the advisor's own back-and-forth: every model call re-sends everything it has read so far. On Claude, Cursor and Antigravity each run is capped at a number of model calls (12 for a review), then asked for its answer. Codex has no cap yet.
+- Claude runs do not load your plugins, hooks, MCP servers or `CLAUDE.md`. On macOS, Cursor and Antigravity run in their own home folder by default, so your own skills, plugins, hooks, rules and MCP servers are not loaded there either. `"isolateProviderHome": false` in the config turns that off. If the isolated home can't be set up, or sign-in fails there, the run uses your normal setup and says so in `warnings`.
 
 ## License
 

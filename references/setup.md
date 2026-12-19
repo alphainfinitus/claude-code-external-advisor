@@ -31,9 +31,11 @@ interactively rather than making the user edit JSON:
    command, so offer to run it. Codex's hint holds two commands: a `brew` one, and an `npm`
    alternative in brackets — offer the first only, since the whole string fails as a command.
    Antigravity's hint is a docs page, not a command at all, so the user installs it themselves.
+   Claude Code's hint is a single `npm` command. One working provider is enough, so don't push the
+   user to install the others.
 3. **Not authenticated** — the entry carries `thenRun`. Every login opens a browser, so they have
-   to be the user's to run. Tell them to type `! cursor-agent login`, `! agy`, or `! codex login`
-   in the session. The `!` prefix runs a shell command there.
+   to be the user's to run. Tell them to type `! cursor-agent login`, `! agy`, `! codex login` or
+   `! claude auth login` in the session. The `!` prefix runs a shell command there.
 4. **Show every `warnings` string verbatim.** Do not paraphrase. `agy` warns when its global
    `toolPermission` setting is `always-proceed`, which means it auto-approves tool calls in
    headless runs, leaving plan mode as the only guard.
@@ -63,12 +65,27 @@ interactively rather than making the user edit JSON:
      let the user choose.
    - If more than one provider is installed and authenticated, ask **which provider first**, then
      the model. If only one is, go straight to the model.
+   - **`claude` alone is enough for all four jobs.** If it is the only one, say once that another
+     company's model gives a more independent review, then move on.
+   - **Recommend a non-Claude model for `review`, `consult` and `advise`** when one is available.
+     On any provider, `claude-*` models share Claude's blind spots. A Claude pick is still fine if
+     the user wants it.
+   - **For `advise`, offer Fable on `claude` next to the newest non-Claude model.** Put both in one
+     question instead of asking for the provider first. The non-Claude one stays the recommended
+     option. Fable's draw is strength: it can check work a smaller Claude model did.
+   - **Before the user picks Fable for any job, say two things.** On some plans it bills usage
+     credits, and these runs do not ask first. Anthropic keeps Fable prompts for 30 days.
+   - **Never offer `claude-fable-*` on `cursor` or `agy`**, for any job. Cursor flags it NO ZDR,
+     meaning prompts are retained.
    - 200+ model ids is not a menu. Offer 3-4 curated options per job.
    - **Recommend the newest model at `high` effort, not its highest tier.** The tiers above
      `high` (`max`, `xhigh`, `ultra`) cost much more per run, for small or mixed gains, and they
      make runs slower and more likely to hit the timeout. Offer one of them only when the user
      asks for the strongest setting. Newest means the highest version number in the live list. Ignore tier names: a 3.8 Flash beats a 3.1 Pro, and Sol
      5.6 beats Codex 5.3. A name like "Pro" or "Codex" says nothing about quality.
+     Claude is the exception, because its families differ in strength: Fable, then Opus, then
+     Sonnet, then Haiku. Compare Claude version numbers inside one family only. When `claude` is the
+     only provider, recommend the newest Opus and offer Fable as the stronger option.
    - **On `codex` the offered ids usually end in `:<effort>`**, like `gpt-5.6-terra:xhigh`. That
      suffix is the reasoning effort, and `doctor` lists one entry per model-and-effort pair. A
      model that offers no efforts is listed bare, with no suffix; that id is fine as-is and runs
@@ -76,11 +93,13 @@ interactively rather than making the user edit JSON:
      below the top one when the live list has no `high` for that model. The tiers are not the same on every model: as of 2026-09-06
      `gpt-5.6-terra` listed an `ultra` tier the others did not. Read the live list, not this
      sentence.
+   - **On `claude` the ids end in `:<effort>` too**, like `claude-fable-5-2:high`. Copy them from the
+     live list. Only full ids work; a short name like `fable` is refused.
    - **On `agy` the effort is part of the model id**, like `gemini-4-neon-high`. Pick the id with
      the effort you want. agy's `--effort` flag is not needed, and it is refused next to an id
      that already carries an effort (measured on agy 1.5.19, 2026-11-29).
    - **Sort the options newest first.** After the recommended one, offer one cheaper or faster
-     option and one from a different lineage.
+     option and one from a different lineage, when there is one.
    - **The question text explains what that job does**, in plain words. Most people do not
      remember the difference between advise and consult.
    - **Every option names its provider and says why you would pick it**: how new it is, lineage
@@ -95,12 +114,15 @@ interactively rather than making the user edit JSON:
      of what was measured. Any provider can still digest a codebase. Nobody can guess that from a
      model id.
    - The lineage rule does not apply to `research`: it is not a judgement of Claude's work, so
-     `claude-*` models are a legitimate pick there. `claude-fable-*` stays excluded on every job,
-     because that exclusion is about prompt retention, not lineage.
-   - Say once, in plain words, how the three read-only guards differ: **codex is the strongest —
-     two write routes were tried and each was blocked, the patch tool by the CLI and a shell write
-     by the operating-system sandbox; Cursor refuses a write at the tool level; agy is only told
-     not to write, and the fingerprint guard catches it if it does.**
+     `claude-*` models are a legitimate pick there. The Fable ban on `cursor` and `agy` still
+     applies to `research`, because it is about prompt retention, not lineage.
+   - Say once, in plain words, how the four read-only guards differ: **on codex two write routes
+     were tried and each was blocked, the patch tool by the CLI and a shell write by the
+     operating-system sandbox; Cursor refuses a write at the tool level; claude is given no write or
+     shell tool at all; agy is only told not to write, and the fingerprint guard catches it if it
+     does.**
+   - If this session has a built-in `advisor` tool, suggest `/advisor off`. Otherwise "ask the
+     advisor" keeps meaning that one, and the user may pay for two advisors.
 6. **Tell them what `advise` sends**, before their first use. This is not optional for someone who
    didn't build the tool. `advise` auto-forwards a distilled copy of the whole session - including
    tool output that happened to pass through it, such as ticket contents, log queries or internal
@@ -110,7 +132,8 @@ interactively rather than making the user edit JSON:
    is OpenAI, and codex likewise keeps a full copy of every session under `~/.codex/sessions/`.
    The runner also passes `--ignore-user-config` there, so the user's own codex MCP servers do not
    spawn during a run; that is not a full seal, because global skills under `~/.agents` and
-   `~/.codex/plugins` are still read.
+   `~/.codex/plugins` are still read. On `claude` that is Anthropic, and Claude Code keeps a local
+   copy under `~/.claude/projects/`.
    A copy is kept under the plugin's own `runs/` directory too. It triggers on phrases as ordinary
    as "am I missing something". Say it plainly once. `review`, `consult` and `research` forward no
    transcript, only the packet, so those are the modes for when session contents matter - but note
@@ -120,7 +143,7 @@ interactively rather than making the user edit JSON:
    the model is still handed the run directory, whose path sits under the plugin's state
    directory, inside the user's home, so it carries their username as well as the repository's
    name - and on `agy` and `codex` the workspace is only the process working directory, so nothing
-   stops a read outside it.
+   stops a read outside it. On `claude`, reads outside the workspace and the run directory are refused.
 7. Write their picks into the config (`doctor` reports its exact path as `configPath`) as
    `"models": {"review": "<provider>/<model>", ...}`, then run
    `EXTERNAL_ADVISOR_HOME="<state dir>" node "<plugin dir>/run.mjs" sync-labels`,

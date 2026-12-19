@@ -1,27 +1,33 @@
 ---
 name: external-advisor
-description: Get a second opinion from a different AI model (GPT-5.x, Grok, Gemini, Composer) through the Cursor, Antigravity or OpenAI Codex CLI, without leaving Claude Code. Use whenever the user asks for an external review, a second opinion, a sanity check from another model, "what would GPT/Gemini/Codex/Cursor say", "am I missing something", "check my approach", wants a PR or diff or design judged by something that isn't Claude, or is stuck on a decision where independent judgement helps - and whenever they name it directly ("use the external-advisor", "/external-advisor"). Also use when the user wants something looked up or researched - library docs, API changes, comparing tools, "what's the current best way to", "find out about", or digesting a large codebase or doc set. Four modes - advise (critique the work THIS agent just did), review (a diff or PR), consult (a question), research (the web or a large file set, sourced). Read this before running cursor-agent, agy or codex by hand.
+description: Get a second opinion from another AI model (GPT-5.x, Grok, Gemini, Composer), or from a stronger Claude model such as Fable, through the Claude Code, Cursor, Antigravity or OpenAI Codex CLI. Use whenever the user asks for an external review, a second opinion, "advisor", "/advisor", "ask the advisor", "what would GPT/Gemini/Fable say", "am I missing something", "check my approach", wants a PR or diff or design judged by another model, or is stuck on a decision where independent judgement helps - and whenever they name it directly ("use the external-advisor", "/external-advisor"). Also use when the user wants something looked up or researched - library docs, API changes, comparing tools, "what's the current best way to", "find out about", or digesting a large codebase or doc set. Four modes - advise (critique the work THIS agent just did), review (a diff or PR), consult (a question), research (the web or a large file set, sourced). Read this before running cursor-agent, agy, codex or claude -p by hand.
 ---
 
 # External advisor
 
-Runs a **different model** over your work and brings its answer back here. The point is lineage
-diversity: Claude reviewing Claude's code shares Claude's blind spots, and a model that never saw
-the reasoning has no reason to find it convincing.
+Runs **another model** over your work and brings its answer back here. There are two reasons to ask:
 
-Three provider CLIs are supported. Each job picks one, in config.
+- **A different model.** Claude reviewing Claude's code shares Claude's blind spots. A model from
+  another company has other ones.
+- **A stronger model.** For example, Fable checks work that Opus did.
+
+Either way the advisor never saw your private reasoning, so it has no reason to find it convincing.
+
+Four provider CLIs are supported. Each job picks one, in config.
 
 | Provider | CLI | Needs | Read-only flag | How strong that guard is |
 |---|---|---|---|---|
 | `cursor` | `cursor-agent` | a Cursor account | `--mode ask` | **dispatch** - the CLI refuses write and shell tool calls |
 | `agy` | `agy` (Google Antigravity) | a Google sign-in | `--mode plan` | **prompt** - the model is *told* not to write; nothing refuses it |
 | `codex` | `codex` (OpenAI Codex) | an OpenAI/ChatGPT sign-in | `-s read-only` | **dispatch** - each write route tried was blocked: the patch tool by the CLI, a shell write by the OS sandbox |
+| `claude` | `claude` (Claude Code) | a Claude sign-in | `--tools` without any write or shell tool | **dispatch** - it is given no write or shell tool |
 
-Only one of the three has to be installed. Whatever is missing simply cannot be picked.
+Only one of the four has to be installed. Whatever is missing simply cannot be picked.
 
-"Dispatch" means the tool call is rejected by the CLI itself. "Prompt" means it is only an
-instruction to the model. Strongest guard first: `codex`, then `cursor`, then `agy`. None of the
-three is a security boundary.
+"Dispatch" means the CLI itself stops the write: it rejects the tool call, or on `claude` it never
+offers the tool. "Prompt" means it is only an instruction to the model. `agy` has the weakest
+guard. Of the two that reject the call, `codex` is stronger than `cursor`. None of the four is a
+security boundary.
 
 On agy, plan mode leaves the full tool list in place: file write, shell, subagents, web search,
 browser control and MCP tools all stay listed (measured on agy 1.1.26). Only the instruction and
@@ -36,9 +42,17 @@ blocked by a different layer: the patch tool was refused by the CLI, and a shell
 new file failed at the OS sandbox. No file appeared either time. No single write was seen blocked
 by both layers. Whether codex spawns its own subagents was not measured.
 
+On claude the model gets five tools: Read, Grep, Glob, WebSearch and WebFetch. It reads only the
+workspace (the project, or the PR's copy) and its own run folder; other reads were refused when
+measured (Claude Code 2.1.353, 2026-12-18).
+
+**Web access is a risk on code someone else wrote.** The claude advisor can use the web on every
+job, as agy can. Text hidden in that code could trick an advisor with web access into sending
+project content to a website. On claude it still cannot change files or run commands.
+
 Two further layers back them up:
 
-- `sandbox` in config, which maps to Cursor's `--sandbox`. agy and codex ignore it.
+- `sandbox` in config, which maps to Cursor's `--sandbox`. agy, codex and claude ignore it.
 - A content fingerprint of the working tree taken before and after every run. If anything moved,
   the run is marked failed even when the model answered.
 
@@ -58,13 +72,25 @@ verbatim, and an unreadable `toolPermission` treated as unknown rather than safe
 setup from memory, and do not skip a step because it looks like a formality — the question order
 and the verbatim warnings are the point.
 
-Never guess at model IDs — they rot fast, and `doctor` is the live list per provider. Steer away
-from `claude-*` for `review` and `consult` on **any** provider: a Claude reviewing Claude's work
-defeats the purpose. agy's catalogue includes `claude-sonnet-4-6` and `claude-opus-4-6-thinking`,
-so that rule applies there too. On 2026-09-06 codex's live list carried no `claude-*` model, so the
-rule had nothing to bite on there — one snapshot, not a promise, so read `doctor` rather than this
-line. It stops at `research`, which judges nothing Claude wrote. Never offer `claude-fable-*`,
-which Cursor flags **NO ZDR**, meaning prompts are retained. That NO ZDR note is Cursor-specific.
+Never guess at model IDs — they rot fast, and `doctor` is the live list per provider.
+
+**Recommend a non-Claude model for `review` and `consult`, on any provider.** A Claude reviewing
+Claude's work shares its blind spots.
+
+- A `claude-*` pick is still fine there when the user wants one, or has no other CLI.
+- agy's catalogue includes `claude-sonnet-4-6` and `claude-opus-4-6-thinking`, so the rule applies
+  there too. On 2026-09-06 codex's live list carried no `claude-*` model. That is one snapshot, not
+  a promise, so read `doctor` rather than this line.
+- `advise` recommends a non-Claude model too, and offers Fable on `claude` next to it.
+- The rule stops at `research`, which judges nothing Claude wrote.
+
+**Fable (`claude-fable-*`) is for the `claude` provider only.**
+
+- Never offer it on `cursor` or `agy`. Cursor flags it **NO ZDR**, meaning prompts are retained.
+- When the user asks for Fable by name, use `claude`. Don't ask which provider.
+- On `claude` any job may use it. Before the user's first Fable run, including a one-off `--model`,
+  say two things: on some plans it bills usage credits and these runs do not ask first, and
+  Anthropic keeps Fable prompts for 30 days.
 
 On `codex` a model id carries its reasoning effort as a suffix: `codex/gpt-5.6-terra:xhigh`. The
 part after the last colon is the effort. The valid values are `low`, `medium`, `high`, `xhigh`,
@@ -73,6 +99,11 @@ rather than composing your own. A *bare slug* is a codex model id with no `:<eff
 `doctor` lists one only for a model that offers no efforts at all, so a bare slug in the config was
 almost always typed by hand rather than copied from `doctor`. Codex runs a bare slug at its own
 default effort.
+
+On `claude` the shape is the same: `claude/claude-fable-5-2:high`. The efforts are `low`, `medium`,
+`high`, `xhigh` and `max`. With no effort, Claude Code uses its own default. Only full ids starting
+with `claude-` work. A short name like `fable` is refused, because it can move to a newer model on
+its own.
 
 ## Where the runner lives
 
@@ -129,7 +160,7 @@ screen for a while; it's what tells the user which model is thinking and in what
 
 When the run comes back, say in one line what happened before you act on it - e.g. "GPT-5.6 Sol
 found 2 issues, verifying both" or "Codex says ship, no findings". The user should never have to
-guess whether the external model agreed with you.
+guess whether the advisor agreed with you.
 
 ## Which mode
 
@@ -139,8 +170,11 @@ naming a verb. Don't ask them to choose - that defeats the point of it being sea
 | The user says | Mode | Why |
 |---|---|---|
 | "review PR 1234", "look at this diff", "is this design sound" | `review` / `consult` | They want judgement on the *code or question*. Your context is deliberately absent - that's the independence they're paying for. |
-| "sanity-check my approach", "am I missing something", "what did I get wrong" | `advise` | They want judgement on *what you just did*. Your context is the whole input. |
+| "ask the advisor", "sanity-check my approach", "am I missing something", "what did I get wrong" | `advise` | They want judgement on *what you just did*. Your context is the whole input. |
 | "look this up", "what's the current best way to X", "read these docs and tell me", "compare these libraries" | `research` | They want *facts with sources*, not judgement. |
+
+**If this session has a built-in `advisor` tool**, a plain "ask the advisor" means that one. Use
+this skill when the user names it, or when there is no built-in tool.
 
 When the user asks to review a PR **and** names external-advisor, do both — it's strictly better
 than either alone:
@@ -152,15 +186,15 @@ than either alone:
 4. Reconcile: found by both → high confidence. Only theirs → verify before relaying. Only
    yours → keep.
 
-## advise — an external model critiques your work
+## advise — another model critiques your work
 
 ```bash
 EXTERNAL_ADVISOR_HOME="${CLAUDE_PLUGIN_DATA}" node "${CLAUDE_PLUGIN_ROOT}/run.mjs" advise \
   --question "what have I got wrong here?"
 ```
 
-This is the built-in `advisor` shape, with a different model. It finds this session's transcript
-by itself and distils it — human turns, your visible prose, and tool calls reduced to name plus
+This is the built-in `advisor` shape, with a model the user picked. It finds this session's
+transcript by itself and distils it — human turns, your visible prose, and tool calls reduced to name plus
 truncated argument and result — so you write no briefing at all. `--question` is optional;
 without it you get a general assessment.
 
@@ -171,13 +205,14 @@ that is Google, which also keeps its own copy under `~/.gemini/antigravity-cli/`
 plugin's control. On `codex` that is OpenAI, which keeps its own copy of every session under
 `~/.codex/sessions/`, also outside this plugin's control. There the runner passes
 `--ignore-user-config`, so the user's own codex MCP servers do not spawn during a run. That is not
-a full seal: global skills under `~/.agents` and `~/.codex/plugins` are still read. `review`,
+a full seal: global skills under `~/.agents` and `~/.codex/plugins` are still read. On `claude`
+that is Anthropic, and Claude Code keeps a local copy under `~/.claude/projects/`. `review`,
 `consult` and `research` forward no transcript, so those are the modes for when session contents
 matter. Step 6 of `references/setup.md` is the full version.
 
 It differs from the built-in `advisor` in one way worth knowing: Claude Code persists thinking
 blocks with their text stripped, so your *internal reasoning* is not on disk and cannot be
-forwarded. The external model sees what you said and did, not what you were thinking. When the
+forwarded. The advisor sees what you said and did, not what you were thinking. When the
 reasoning is the thing you want checked, put it in `--question` yourself.
 
 Reach for it when you've done substantial work and are about to commit to it: before declaring
@@ -246,7 +281,7 @@ EXTERNAL_ADVISOR_HOME="${CLAUDE_PLUGIN_DATA}" node "${CLAUDE_PLUGIN_ROOT}/run.mj
   change is *for* can only find syntax problems.
 - `--model <provider>/<model>` overrides both provider and model for a single run, without
   touching config. A bare `--model <id>` keeps the job's configured provider and swaps only the
-  model. On `codex` the effort suffix is part of the model half:
+  model. On `codex` and `claude` the effort suffix is part of the model half:
   `--model codex/gpt-5.6-terra:xhigh`.
 
 When the user names a model in their request ("review PR 1234 with Sol", "what does Gemini think",
@@ -267,7 +302,9 @@ second look, they will ask for one.
 **Send the diff and the intent, and nothing else.** Do not summarise your own reasoning into
 the packet, do not explain why you made each choice, do not pre-empt objections. All of that
 converts an independent reviewer into an echo of you, which is precisely the thing you're
-paying for it not to be. The agent reads the repo itself and picks up `AGENTS.md` natively.
+paying for it not to be. The agent reads the repo itself. Cursor, agy and codex pick up `AGENTS.md`
+natively. On `claude` neither `AGENTS.md` nor `CLAUDE.md` is loaded, but the review prompt tells it
+to read them.
 
 ## consult — a second opinion on a problem
 
@@ -278,7 +315,7 @@ EXTERNAL_ADVISOR_HOME="${CLAUDE_PLUGIN_DATA}" node "${CLAUDE_PLUGIN_ROOT}/run.mj
   --packet /tmp/packet.md
 ```
 
-Unlike review, here your reasoning is the point — the external model is checking *it*, not
+Unlike review, here your reasoning is the point — the advisor is checking *it*, not
 just the code. A good packet is short and concrete:
 
 - **The question**, stated as a decision to be made, not a topic to discuss.
@@ -299,7 +336,7 @@ EXTERNAL_ADVISOR_HOME="${CLAUDE_PLUGIN_DATA}" node "${CLAUDE_PLUGIN_ROOT}/run.mj
 ```
 
 Use it to move bulk reading off your own context: web lookups with real sources, or digesting a
-large codebase or doc set. Unlike the other three verbs this one is not about lineage diversity —
+large codebase or doc set. Unlike the other three verbs this one is not about a second opinion —
 you are delegating legwork, not asking for judgement.
 
 Offload when the job needs three or more sources, or a whole document set. For a single quick fact,
@@ -332,7 +369,7 @@ use your own WebSearch: a run costs minutes and real quota, which is not worth p
 from provider to provider, so read its `webNote` for what was actually measured. Treat web lookups
 on a `restricted` provider as unreliable; digesting local files still works either way. Cursor is
 still the only `restricted` provider; its `webNote` records an allow-list on URL fetch, and a
-search tool that was never measured. `agy` and `codex` are both `full`. Check the report's
+search tool that was never measured. `agy`, `codex` and `claude` are all `full`. Check the report's
 `tools_used` block afterwards.
 
 ### Reading a research result
@@ -381,9 +418,12 @@ original run's saved metadata, so you pass only `--session` and `--message`.
 A `research --scratch` run is the one thing you cannot resume, and the runner refuses it rather
 than quietly running the follow-up in the repository.
 
-On `agy` and `codex`, if the reply carries a different conversation id than the one you asked for,
-the run fails instead of answering from a fresh conversation. Cursor has no such check. An id
-`codex` does not recognise fails outright rather than quietly starting a new thread.
+A follow-up stays on the session's own model. On `claude` the runner asks again for the model and
+effort of the session's last run that worked. `--model` overrides it.
+
+On `agy`, `codex` and `claude`, if the reply carries a different conversation id than the one you
+asked for, the run fails instead of answering from a fresh conversation. Cursor has no such check.
+An id `codex` does not recognise fails outright rather than quietly starting a new thread.
 
 ## Reading the result
 
@@ -392,15 +432,25 @@ model, usage, elapsedMs, treeChanged}`, plus `guardViolation` and `changedRoots`
 is true. `changedRoots` lists the paths that moved: the repository, the throwaway workspace, or
 both. A `research --scratch` run also carries `"scratch": true`.
 
-Every run also carries `isolated`, true when the provider ran under its own home (see Config).
-A `cursor` or `agy` run carries `budget`: `{maxModelCalls, modelCalls, toolCalls, stoppedBy, salvaged}`.
+**`answeredBy` means another model did part of the run.** Only a `claude` run can carry it, for
+example when Fable falls back to Opus. It is a string: the model that wrote `result`. The run then
+has `ok: false` and `doNotRerun: true`, but the answer is still in `result`. `error` says which of
+these happened:
+
+- **Another model wrote the answer.** Relay it only with "written by X, not Y".
+- **The picked model wrote the answer**, and another model only did earlier work. Then `answeredBy`
+  is the picked model itself. Say that instead, and name the other model from `error`.
+
+Every run also carries `isolated`, true when the provider ran under its own home (see Config). It
+is always false on `claude`, where `--safe-mode` does that job.
+A `cursor`, `agy` or `claude` run carries `budget`: `{maxModelCalls, modelCalls, toolCalls, stoppedBy, salvaged}`.
 `stoppedBy` is `"budget"` when the run used up its model calls, `"deadline"` when it neared
 `timeoutSeconds`, and null when it finished by itself. After a stop the runner asks the same
 session once for its answer so far, and `salvaged: true` means that answer is `result`: say so
 when you relay it, since the model says what it did not get to check. `doNotRerun: true` marks
-any stopped or timed-out run, including an agy run that gave up at its own deadline. On cursor
-and agy `usage` is summed from per-call events, so it covers the stopped part too, except the one
-call that was in flight when the run was stopped. `usagePartial: true` marks any stopped or
+any stopped or timed-out run, including an agy run that gave up at its own deadline, and any run
+with `answeredBy`. On cursor, agy and claude `usage` is summed from per-call events, so it covers
+the stopped part too, except the one call that was in flight when the run was stopped. `usagePartial: true` marks any stopped or
 timed-out run: its `usage` is a floor, not the full spend. A run that ended with no answer may carry `lastAssistantText`. `warnings` lists
 anything the user should know, such as an isolated sign-in that fell back to the real home.
 
@@ -421,8 +471,8 @@ minutes of reading the actual file. Verify before you relay, and tell the user w
 you checked and which you're passing through unverified. Relaying a wrong finding as fact
 costs them more than the review saved.
 
-Attribute the source when you relay: it's the external model's opinion, not yours, and the
-user should know which is which.
+Attribute the source when you relay: it's the advisor's opinion, not yours, and the
+user should know which is which. That holds when the advisor is a Claude model too.
 
 ## When something fails
 
@@ -451,6 +501,8 @@ come from there, and all are fixed by the user, not by retrying:
 
 - `unknown codex reasoning effort "<x>" in model "<id>"; valid efforts are ...` — the `:<effort>`
   suffix is not one codex takes. Fix the `--model` you passed, or run setup to fix the config.
+  `claude` has two of its own: `unknown claude effort "<x>" ...`, and `claude models need the full
+  id starting with "claude-" ...` for a short name.
 - `<bin> not found on PATH` — carries `installHint` and `thenRun`. The CLI is not installed.
 - `<bin> is not signed in` — carries `raw`, the CLI's own reason, and `thenRun`. Relay `raw`
   verbatim. This check exists because a signed-out `agy` would otherwise block for 60 seconds
@@ -487,11 +539,12 @@ be edited further without its status line moving. Git-ignored files are out of s
 
 `node --test run.test.mjs` covers the runner's safeguards: the non-git rejection, the write
 guard, untracked-only reviews, run-history isolation, both PR base-ref failures, config resolution,
-all three providers end to end, the research verb's argument rules and scratch cleanup, the
+all four providers end to end, the research verb's argument rules and scratch cleanup, the
 model-call budget, its salvage turn and its usage, and the isolated provider home.
-103 tests. The suite stubs `gh`, `cursor-agent`, `agy` and `codex` on PATH, so it needs
-no network and no account with any vendor. Run it after a Cursor, Antigravity or Codex CLI upgrade,
-alongside re-checking what `--mode ask`, `--mode plan` and `-s read-only` actually block.
+125 tests. The suite stubs `gh`, `cursor-agent`, `agy`, `codex` and `claude` on PATH, so it needs
+no network and no account with any vendor. Run it after a Cursor, Antigravity, Codex or Claude Code
+upgrade, alongside re-checking what `--mode ask`, `--mode plan`, `-s read-only` and claude's
+`--tools` list actually block.
 
 ## Config
 
@@ -499,12 +552,12 @@ The config file (`doctor` reports `configPath`):
 
 | Key | Meaning |
 |---|---|
-| `models.review` / `.advise` / `.consult` / `.research` | `"<provider>/<model>"`. Both halves required. On `codex` the model half usually ends in `:<effort>`; a bare id with no suffix is legal and runs at codex's default effort. |
-| `timeoutSeconds` | Hard kill for a run. Default 900. A cursor or agy run is stopped and asked for its answer a little before it (up to 120s early). |
-| `maxModelCalls` | Per job: `{review, consult, advise, research, resume}`. Model calls a run may make before it is stopped and asked for its answer. Defaults 12 / 8 / 8 / 15 / 8. `--max-calls N` overrides one run. Enforced on cursor and agy; codex ignores it for now. |
-| `isolateProviderHome` | Boolean, default `true`. Runs cursor under `<state>/provider-home/cursor-agent`, which links only the macOS keychain, so your Claude Code skills, plugins, hooks, user rules and MCP servers are not loaded into every model call. Runs agy under `<state>/provider-home/agy`, which links the macOS keychain, agy's sign-in token file and its own `settings.json`, so its plugins, skills, MCP servers and `GEMINI.md` are not loaded either; the settings link keeps your `toolPermission`. Workspace rules (the repo's own `AGENTS.md` / `CLAUDE.md`) still load. macOS only; elsewhere it does nothing. |
+| `models.review` / `.advise` / `.consult` / `.research` | `"<provider>/<model>"`. Both halves required. On `codex` the model half usually ends in `:<effort>`; a bare id with no suffix is legal and runs at codex's default effort. `claude` ids work the same way, with Claude Code's default. |
+| `timeoutSeconds` | Hard kill for a run. Default 900. A cursor, agy or claude run is stopped and asked for its answer a little before it (up to 120s early). |
+| `maxModelCalls` | Per job: `{review, consult, advise, research, resume}`. Model calls a run may make before it is stopped and asked for its answer. Defaults 12 / 8 / 8 / 15 / 8. `--max-calls N` overrides one run. Enforced on cursor, agy and claude; codex ignores it for now. |
+| `isolateProviderHome` | Boolean, default `true`. Runs cursor under `<state>/provider-home/cursor-agent`, which links only the macOS keychain, so your Claude Code skills, plugins, hooks, user rules and MCP servers are not loaded into every model call. Runs agy under `<state>/provider-home/agy`, which links the macOS keychain, agy's sign-in token file and its own `settings.json`, so its plugins, skills, MCP servers and `GEMINI.md` are not loaded either; the settings link keeps your `toolPermission`. On both, workspace rules (the repo's own `AGENTS.md` / `CLAUDE.md`) still load. macOS only; elsewhere it does nothing. codex and claude ignore it. claude does not need it: `--safe-mode` keeps your plugins, hooks, MCP servers and `CLAUDE.md` out, and the repo's own `CLAUDE.md` is not loaded either. |
 | `keepRuns` | Run folders kept per repository. Default 20. |
-| `sandbox` | Boolean, default `true`. Cursor maps it to `--sandbox enabled` / `disabled`. agy and codex ignore it. |
+| `sandbox` | Boolean, default `true`. Cursor maps it to `--sandbox enabled` / `disabled`. agy, codex and claude ignore it. |
 | `maxDiffBytes` / `maxAdviseBytes` | Size caps, in JavaScript characters. Truncation is always reported. |
 | `modelLabels` | `modelLabels[provider][modelId]` display names, refreshed by `sync-labels`. |
 
@@ -513,10 +566,12 @@ config is caught whole rather than half-read.
 
 A codex model whose `:<effort>` suffix codex does not take is rejected the same way, with
 `models.<job>: unknown codex reasoning effort "<x>" in model "<id>"; valid efforts are ...`.
-`doctor` reports it in `configErrors`, so a bad effort is caught at setup and not on every run.
+So is a claude model with a bad effort or a short name. `doctor` reports it in `configErrors`, so a
+bad id is caught at setup and not on every run.
 
 `doctor` returns fresh labels per provider, so setup can refresh that table whenever the picks
 change. To change a default model, offer the live list from `doctor` and write the pick back here.
 
-Default picks are non-Claude on purpose, on every provider. `claude-fable-*` is excluded outright:
-Cursor flags it **NO ZDR**, meaning prompts are retained.
+Recommended picks for `review`, `consult` and `advise` are non-Claude on purpose. A user whose only
+CLI is Claude Code can still use `claude` for all four jobs. `claude-fable-*` is excluded on
+`cursor` and `agy` only: Cursor flags it **NO ZDR**, meaning prompts are retained.
