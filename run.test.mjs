@@ -2776,7 +2776,8 @@ describe('claude provider', () => {
     const { home, repo, bin } = setup('claudesubfolder', { argvLog: log, calls: 50 });
     const { sub, top } = subfolder(repo);
 
-    const out = runCli(['review', '--repo', sub, '--max-calls', '2'], { home, bin });
+    // A home folder that does not exist turns widening off, so the test brings its own.
+    const out = runCli(['review', '--repo', sub, '--max-calls', '2'], { home, bin, env: { HOME: home } });
 
     assert.equal(out.budget.salvaged, true, out.error);
     assert.deepEqual(readFileSync(log, 'utf8').trim().split('\n').map(addDirs), [
@@ -2840,6 +2841,20 @@ describe('claude provider', () => {
     }
   });
 
+  it('knows the home folder in another letter case', (t) => {
+    // macOS ignores case in paths, so HOME may be spelled differently from what git prints. Plain
+    // realpathSync keeps the spelling it is given, and the run was then given the whole home folder.
+    const log = join(tmp('argv'), 'argv.log');
+    const { home, repo, bin } = setup('claudehomecase', { argvLog: log });
+    const HOME = join(dirname(repo), basename(repo).toUpperCase());
+    if (!existsSync(HOME)) return t.skip('this disk tells letter case apart');
+
+    const out = consult(subfolder(repo).sub, { home, bin, env: { HOME } });
+
+    assert.equal(out.ok, true, out.error);
+    assert.deepEqual(addDirs(readFileSync(log, 'utf8')), [out.runDir]);
+  });
+
   it('still widens a consult in a repository inside the home folder', () => {
     // That is where most repositories are, so the home folder rule must not reach them.
     const log = join(tmp('argv'), 'argv.log');
@@ -2864,7 +2879,7 @@ describe('claude provider', () => {
     writeFileSync(join(repo, 'tracked.txt'), 'after\n');
     const { sub, top } = subfolder(repo);
 
-    const out = runCli(['review', '--repo', sub], { home, bin });
+    const out = runCli(['review', '--repo', sub], { home, bin, env: { HOME: home } });
 
     assert.equal(out.ok, true, out.error);
     assert.deepEqual(addDirs(readFileSync(log, 'utf8')), [out.runDir, top]);

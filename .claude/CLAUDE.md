@@ -19,7 +19,7 @@ duplicate either here.
 No build, no lint, no dependencies. The runner is stdlib-only Node (ESM, `.mjs`).
 
 ```bash
-node --test run.test.mjs                                         # full suite (~70s, 167 tests)
+node --test run.test.mjs                                         # full suite (~70s, 168 tests)
 node --test --test-name-pattern "write guard" run.test.mjs       # one describe/it by name
 node run.mjs doctor                                              # health check: binary, auth, live model list, resolved paths
 claude plugin validate . --strict                                # manifest check
@@ -118,7 +118,9 @@ records which:
   given with `--add-dir`. Those are the run directory, the top of the repository when the run starts
   below it, and on a resume the session's earlier run folders. `wideTop()` leaves the top out in two
   cases. One is a run that has the web (`research` and its follow-ups), because the whole repository
-  plus the web is the mix to avoid. The other is a top that is the user's home folder or above it.
+  plus the web is the mix to avoid. (Once the `research` run is pruned, its follow-up loses the web and
+  may get the top, so it still never has both.) The other is a top that is the user's home folder or
+  above it.
   The top is asked of the workspace, never of `repo`, so a PR review never reaches the user's
   checkout. Its follow-up does: `resume` runs in the checkout, not in the PR's copy. The run folders
   come from where each run was found, never from a path in `meta.json`. Never use plan mode here: it

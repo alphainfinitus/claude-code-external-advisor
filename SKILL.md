@@ -55,8 +55,10 @@ WebFetch. Every run reads only these folders:
 
 Other reads were refused when measured (Claude Code 2.1.353, 2026-12-18).
 
-`research` has the web, so it never gets more than its start folder. Neither do its follow-ups. To
-cover the whole repository, start it at the top or pass `--repo <top>`.
+`research` has the web, so it never gets more than its start folder. Neither do its follow-ups, while
+the `research` run is still in the run history. After that a follow-up may read the whole repository,
+but it no longer has the web. To cover the whole repository in `research`, start it at the top or pass
+`--repo <top>`.
 
 **Web access is a risk on code someone else wrote.** Text hidden in that code could trick an advisor
 with web access into sending project content to a website. On claude only `research` can use the web,
@@ -616,7 +618,7 @@ guard, untracked-only reviews, run-history isolation, both PR base-ref failures,
 all four providers end to end, the research verb's argument rules and scratch cleanup, the
 model-call budget, its salvage turn and its usage, the isolated provider home, and when the
 automatic mode reminder prints.
-167 tests. The suite stubs `gh`, `cursor-agent`, `agy`, `codex` and `claude` on PATH, so it needs
+168 tests. The suite stubs `gh`, `cursor-agent`, `agy`, `codex` and `claude` on PATH, so it needs
 no network and no account with any vendor. Run it after a Cursor, Antigravity, Codex or Claude Code
 upgrade, alongside re-checking what `--mode ask`, `--mode plan`, `-s read-only` and claude's
 `--tools` list actually block.
