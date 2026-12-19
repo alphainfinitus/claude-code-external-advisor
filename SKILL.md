@@ -594,7 +594,7 @@ guard, untracked-only reviews, run-history isolation, both PR base-ref failures,
 all four providers end to end, the research verb's argument rules and scratch cleanup, the
 model-call budget, its salvage turn and its usage, the isolated provider home, and when the
 automatic mode reminder prints.
-142 tests. The suite stubs `gh`, `cursor-agent`, `agy`, `codex` and `claude` on PATH, so it needs
+145 tests. The suite stubs `gh`, `cursor-agent`, `agy`, `codex` and `claude` on PATH, so it needs
 no network and no account with any vendor. Run it after a Cursor, Antigravity, Codex or Claude Code
 upgrade, alongside re-checking what `--mode ask`, `--mode plan`, `-s read-only` and claude's
 `--tools` list actually block.

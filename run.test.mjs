@@ -2609,6 +2609,7 @@ describe('claude provider', () => {
   const CLAUDE = {
     models: {
       review: 'claude/claude-haiku-5-5:high',
+      advise: 'claude/claude-haiku-5-5',
       consult: 'claude/claude-haiku-5-5',
       research: 'claude/claude-haiku-5-5',
     },
@@ -2661,6 +2662,32 @@ describe('claude provider', () => {
     // Text hidden in the code under review could talk an advisor with web access into sending the
     // project to a website, so a review must not carry the web tools.
     assert.doesNotMatch(L, /--allowedTools|WebSearch|WebFetch/);
+  });
+
+  it('gives consult no web tools', () => {
+    // Each job starts its own run, so the check on review says nothing about this one. A consult
+    // reads the project too, and could be talked into sending it to a website.
+    const log = join(tmp('argv'), 'argv.log');
+    const { home, repo, bin } = setup('claudeconsultweb', { argvLog: log });
+
+    const out = consult(repo, { home, bin });
+
+    assert.equal(out.ok, true, out.error);
+    assert.equal(toolFlags(readFileSync(log, 'utf8')), FILE_TOOLS);
+  });
+
+  it('gives advise no web tools', () => {
+    // Its packet holds the session transcript as well as access to the project, so it has the most
+    // to leak.
+    const log = join(tmp('argv'), 'argv.log');
+    const { home, repo, bin } = setup('claudeadviseweb', { argvLog: log });
+    const context = join(tmp('context'), 'story.md');
+    writeFileSync(context, 'what happened so far\n');
+
+    const out = runCli(['advise', '--repo', repo, '--context', context], { home, bin });
+
+    assert.equal(out.ok, true, out.error);
+    assert.equal(toolFlags(readFileSync(log, 'utf8')), FILE_TOOLS);
   });
 
   it('gives research the web tools, and the approval they need', () => {
@@ -3194,6 +3221,29 @@ describe('claude resume', () => {
     assert.equal(out.ok, true, out.error);
     const lines = readFileSync(log, 'utf8').trim().split('\n');
     assert.deepEqual(lines.map(toolFlags), [WEB_TOOLS, WEB_TOOLS, WEB_TOOLS]);
+  });
+
+  it('gives a follow-up no web tools once the research run was pruned', () => {
+    // With the first run gone, nothing shows what the session started as. Guessing research would
+    // hand the web to a follow-up of any session whose first run was pruned.
+    const home = tmp('home');
+    writeConfig(home, CLAUDE);
+    const repo = reviewRepo('claudepruned');
+    const log = join(tmp('argv'), 'argv.log');
+    const bin = stubBin({ claude: claudeStub({ argvLog: log }) });
+    const resume = ['resume', '--repo', repo, '--session', 'claude-sess-1', '--message', 'why?'];
+
+    const first = runCli(['research', '--repo', repo, '--question', 'q?'], { home, bin });
+    assert.equal(first.ok, true, first.error);
+    const second = runCli(resume, { home, bin });
+    assert.equal(second.ok, true, second.error);
+    rmSync(first.runDir, { recursive: true });
+
+    const out = runCli(resume, { home, bin });
+
+    assert.equal(out.ok, true, out.error);
+    const lines = readFileSync(log, 'utf8').trim().split('\n');
+    assert.deepEqual(lines.map(toolFlags), [WEB_TOOLS, WEB_TOOLS, FILE_TOOLS]);
   });
 
   it('still sends no model on a resume for the other providers', () => {

@@ -195,11 +195,12 @@ function agyPrintTimeout(timeoutSeconds) {
  * prompt, because the CLIs disagree about where the prompt goes. `web` is true when the job needs
  * the web. Only claude reads it: the other CLIs get the same argv either way.
  * `readOnlyStrength` says how strong the read-only guard is: "dispatch" means the CLI refuses the
- * tool call or never offers the tool,
- * "prompt" means the model is only told not to write. `webAccess` says how much of the web that
- * CLI reached when it was last tried: "full" means both web search and URL fetch worked,
- * "restricted" means at least one of them is limited or was never proven, and `webNote` carries the detail with the date. Both are
- * measurements of what the CLI did, not vendor policy, so re-measure after a CLI upgrade. They are
+ * tool call or never offers the tool, "prompt" means the model is only told not to write.
+ * `webAccess` says how much of the web that CLI reached when it was last tried: "full" means both
+ * web search and URL fetch worked, "restricted" means at least one of them is limited or was never
+ * proven, and `webNote` carries the detail with the date. Both are measurements of what the CLI did,
+ * not vendor policy, so re-measure after a CLI upgrade. claude's note also states which jobs get the
+ * web tools, which is this plugin's choice, so change it together with `web`. Both fields are
  * declared per CLI and never inferred, because `research` runs on whichever provider its job is
  * configured with and setup has to say what that CLI can reach before someone picks it.
  * `parse` returns the normalized {ok, text, sessionId, usage, error}, so nothing downstream knows

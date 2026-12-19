@@ -19,7 +19,7 @@ duplicate either here.
 No build, no lint, no dependencies. The runner is stdlib-only Node (ESM, `.mjs`).
 
 ```bash
-node --test run.test.mjs                                         # full suite (~70s, 142 tests)
+node --test run.test.mjs                                         # full suite (~70s, 145 tests)
 node --test --test-name-pattern "write guard" run.test.mjs       # one describe/it by name
 node run.mjs doctor                                              # health check: binary, auth, live model list, resolved paths
 claude plugin validate . --strict                                # manifest check
@@ -145,9 +145,10 @@ half-read. `modelLabels` is keyed by provider, then model id.
 format. Each entry carries `bin`, `installHint`, `loginHint`, `readOnly` (the flag that makes the
 run read-only), `readOnlyStrength` (`"dispatch"` when the CLI refuses the tool call or never offers
 the tool, `"prompt"` when the model is merely told), `buildArgs`, `listModels` (which doubles as the
-auth probe unless the entry defines `auth`), and `parse`, plus `webAccess` (`full` or `restricted`) and `webNote`, the measured web reach that only
-`doctorReport` surfaces, for `references/setup.md` step 5 to read when a model is picked. No run path
-checks them, so a one-off `research --model cursor/<id>` gets no `restricted` warning anywhere.
+auth probe unless the entry defines `auth`), and `parse`, plus `webAccess` (`full` or `restricted`)
+and `webNote`, the measured web reach that only `doctorReport` surfaces, for `references/setup.md`
+step 5 to read when a model is picked. claude's `webNote` also states which jobs get the web. No run
+path checks them, so a one-off `research --model cursor/<id>` gets no `restricted` warning anywhere.
 Ten are optional:
 
 - `watch(event, state)` — reads one line of a streaming output format and returns `{sessionId,
@@ -238,10 +239,11 @@ tell when it is running inside a subagent, which is why SKILL.md insists on `--c
   never silent.
 - The lineage rule stops at `research`, which judges nothing Claude wrote. The `claude-fable-*` ban
   on `cursor` and `agy` does not stop there: it is about prompt retention, not lineage.
-- `webAccess` and `webNote` on a `PROVIDERS` entry are measurements, not policy. `research` runs on
-  whatever provider its job names; a `restricted` rating narrows what it can do, never whether it
-  runs. Re-measure after a CLI upgrade. Which claude jobs get web tools is policy, and it is set by
-  `web`, not by these two.
+- `webAccess` and `webNote` on a `PROVIDERS` entry are measurements, not policy, with one
+  exception below. `research` runs on whatever provider its job names; a `restricted` rating narrows
+  what it can do, never whether it runs. Re-measure after a CLI upgrade. The exception: claude's
+  `webNote` also states which jobs get the web tools. That is policy. The note only reports it, and
+  `web` sets it, so change both together.
 - The budget unit is the model call, not the tool call: one turn can issue many parallel tool
   calls, and a review's should-fix findings outside the diff were first opened at tool calls 19
   and 44 but model calls 9 and 10. A stop is followed by one wrap-up turn in the same session,
