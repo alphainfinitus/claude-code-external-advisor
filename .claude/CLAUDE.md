@@ -223,11 +223,13 @@ tell when it is running inside a subagent, which is why SKILL.md insists on `--c
 
 - Recommended models for `review`, `consult` and `advise` are non-Claude on purpose. `claude` is
   still allowed for every job, and is enough for a user with no other CLI. `advise` offers Fable
-  next to the recommended pick, because a stronger Claude is the second reason to ask. agy's
-  catalogue includes `claude-sonnet-4-6` and `claude-opus-4-6-thinking`, so the lineage rule
-  (recommend non-`claude-*` for `review` and `consult`) applies there too. codex's
-  catalogue carried no `claude-*` model when it was checked on 2026-09-06, so the rule had nothing
-  to bite on there; that is one snapshot, not a guarantee.
+  next to the recommended pick, because a stronger Claude is the second reason to ask. When the pick
+  is on `claude`, `advise` recommends the newest Fable, because most people already work in Opus and
+  an Opus advisor would be the same model checking itself. The other three jobs recommend the newest
+  Opus there, because Fable may cost extra. agy's catalogue includes `claude-sonnet-4-6` and
+  `claude-opus-4-6-thinking`, so the lineage rule (recommend non-`claude-*` for `review` and
+  `consult`) applies there too. codex's catalogue carried no `claude-*` model when it was checked on
+  2026-09-06, so the rule had nothing to bite on there; that is one snapshot, not a guarantee.
 - Never offer `claude-fable-*` on `cursor` or `agy` (Cursor flags it NO ZDR; that note is
   Cursor-only). On `claude` it is allowed, once the user has heard about billing and retention.
 - Nothing but the packet path goes on the provider command line. Diffs, questions, and transcripts

@@ -85,7 +85,9 @@ Claude's work shares its blind spots.
 - agy's catalogue includes `claude-sonnet-4-6` and `claude-opus-4-6-thinking`, so the rule applies
   there too. On 2026-09-06 codex's live list carried no `claude-*` model. That is one snapshot, not
   a promise, so read `doctor` rather than this line.
-- `advise` recommends a non-Claude model too, and offers Fable on `claude` next to it.
+- `advise` recommends a non-Claude model too, and offers Fable on `claude` next to it. When `advise`
+  is on `claude`, recommend the newest Fable, not Opus: most people already work in Opus, so an Opus
+  advisor is the same model checking itself. If the live list has no Fable, recommend the newest Opus.
 - The rule stops at `research`, which judges nothing Claude wrote.
 
 **Fable (`claude-fable-*`) is for the `claude` provider only.**

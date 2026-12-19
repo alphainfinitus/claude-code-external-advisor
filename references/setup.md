@@ -73,14 +73,15 @@ interactively rather than making the user edit JSON:
    - **For `advise`, when a non-Claude provider is signed in, skip the provider question.** Ask one
      question with these options:
      - the newest non-Claude model of each signed-in non-Claude provider, one per provider;
-     - Fable on `claude`, if `claude` is signed in. Its draw is strength: it can check work a smaller
-       Claude model did.
+     - the newest Fable on `claude`, if `claude` is signed in and its live list has one. Its draw is
+       strength: it can check work a smaller Claude model did.
 
      If there is room left, add from the usual mix below, up to four options. Recommend the newest
      non-Claude model of the provider that `review` uses. If that provider is `claude`, or is not
      signed in, use the first signed-in one of `codex`, `cursor`, `agy` instead.
    - **Before the user picks Fable for any job, say two things.** On some plans it bills usage
-     credits, and these runs do not ask first. Anthropic keeps Fable prompts for 30 days.
+     credits, and these runs do not ask first. Anthropic keeps Fable prompts for 30 days. Say them
+     before the first question that offers Fable, or inside it, and never after the answer.
    - **Never offer `claude-fable-*` on `cursor` or `agy`**, for any job. Cursor flags it NO ZDR,
      meaning prompts are retained.
    - 200+ model ids is not a menu. Offer 3-4 curated options per job.
@@ -91,9 +92,14 @@ interactively rather than making the user edit JSON:
      5.6 beats Codex 5.3. A name like "Pro" or "Codex" says nothing about quality.
      Claude is the exception, because its families differ in strength: Fable, then Opus, then
      Sonnet, then Haiku. Compare Claude version numbers inside one family only.
-   - **Whenever the pick is on `claude`, for any job, recommend the newest Opus** and offer Fable as
-     the stronger option, because Fable may cost extra. The `advise` rule above comes first when a
-     non-Claude provider is signed in.
+   - **When the pick is on `claude`, the job decides which model to recommend:**
+     - **`advise`: the newest Fable, at `high`.** Offer the newest Opus as the cheaper option. Most people
+       already work in Opus, so an Opus advisor is the same model checking itself. This is for when no
+       non-Claude provider is signed in, or the user asked for Claude. Otherwise the `advise` rule
+       above decides, and Fable is only offered.
+     - **`review`, `consult` and `research`: the newest Opus, at `high`.** Offer the newest Fable as
+       the stronger option, because it may cost extra.
+     - **No Fable in the live list:** recommend the newest Opus for `advise` too.
    - **On `codex` the offered ids usually end in `:<effort>`**, like `gpt-5.6-terra:xhigh`. That
      suffix is the reasoning effort, and `doctor` lists one entry per model-and-effort pair. A
      model that offers no efforts is listed bare, with no suffix; that id is fine as-is and runs
@@ -114,8 +120,9 @@ interactively rather than making the user edit JSON:
      (is it unlike Claude?), speed, context size, track record on this repo. "agy /
      gemini-3.8-flash-high — newest Gemini, large context, different lineage from Claude" beats
      a bare model id every time.
-   - Offer "same as advise" as a `consult` option; they are usually the same job. Mark the
-     current value so a no-op answer is easy.
+   - Offer "same as advise" as a `consult` option; they are usually the same job. That does not
+     change which model is recommended for `consult`. Mark the current value so a no-op answer is
+     easy.
    - For `research`, show the provider's `webAccess` and `webNote` from `doctor` in the option
      text. `restricted` means that provider's web reach was measured to be limited, so treat web
      lookups there as unreliable; the limit differs per provider, and its `webNote` is the record
