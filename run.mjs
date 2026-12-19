@@ -211,6 +211,8 @@ function agyPrintTimeout(timeoutSeconds) {
  * that are a different model.
  * `verifySession(requested, returned)` and `warnings(run)` are the other two. `watch(event, state)`,
  * `env`, `selfTimeout` and `homeIsolation` are described where cursor and agy define them.
+ * One optional flag: `resendModelOnResume` makes a resume that names no model ask again for the
+ * one the session last ran on. Without it such a resume sends no model and the CLI keeps its own.
  */
 const PROVIDERS = {
   cursor: {
@@ -641,6 +643,9 @@ const PROVIDERS = {
     validateModel(model) {
       return splitClaudeEffort(model).error;
     },
+    // Claude Code keeps the model on a resume, but whether it keeps the effort was never measured.
+    // `otherModels` is also only checked on a run that asked for a model.
+    resendModelOnResume: true,
     // Claude Code can answer with another model without failing, as when Fable falls back to Opus.
     // A [1m] ending or a date only spells the same model another way.
     otherModels(requested, answered) {
@@ -911,9 +916,15 @@ function resolveModel(cfg, job, override) {
  * Finds the provider that issued a session id, by scanning run metadata. A session id is only
  * valid on the CLI that created it, so resume must not guess. The run's `scratch` flag comes back
  * with it, because a scratch run is the one kind resume cannot reproduce.
+ *
+ * A session has one run per follow-up, so the newest run that named a model wins, or the newest of
+ * all when none did. `model` is null then: what meta.json holds is a placeholder starting with "(".
+ * Newest is by `startedAt`, because follow-ups can sit in different repos' folders, and folder
+ * names do not sort by time across those and are only exact to the second.
  */
 function findRunProvider(session) {
   if (!existsSync(RUNS)) return null;
+  const found = [];
   for (const bucket of readdirSync(RUNS)) {
     let runs;
     try {
@@ -924,13 +935,19 @@ function findRunProvider(session) {
     for (const run of runs) {
       try {
         const m = JSON.parse(readFileSync(join(RUNS, bucket, run, 'meta.json'), 'utf8'));
-        if (m.sessionId === session && Object.hasOwn(PROVIDERS, m.provider)) {
-          return { provider: m.provider, model: m.model, scratch: Boolean(m.scratch), isolated: Boolean(m.isolated) };
-        }
+        if (m.sessionId === session && Object.hasOwn(PROVIDERS, m.provider)) found.push(m);
       } catch {}
     }
   }
-  return null;
+  if (!found.length) return null;
+  const named = found.filter((m) => m.model && !m.model.startsWith('('));
+  const newest = (named.length ? named : found).reduce((a, b) => (b.startedAt > a.startedAt ? b : a));
+  return {
+    provider: newest.provider,
+    model: named.length ? newest.model : null,
+    scratch: Boolean(newest.scratch),
+    isolated: Boolean(newest.isolated),
+  };
 }
 
 /**
@@ -2489,9 +2506,9 @@ async function main() {
         'cannot resume a scratch run; its workspace was deleted and a resume would run in the repository. Start a fresh research --scratch run instead.',
       );
     }
-    // No model unless explicitly given: a resumed session keeps the model it started with, so
-    // defaulting here would silently answer a review follow-up with the consult model.
-    let model = null;
+    // Never a model from config: a resumed session keeps the model it started with, so defaulting
+    // here would silently answer a review follow-up with the consult model.
+    let model = PROVIDERS[origin.provider].resendModelOnResume ? origin.model : null;
     if (args.model && args.model !== true) {
       const spec = String(args.model);
       if (spec.includes('/')) {

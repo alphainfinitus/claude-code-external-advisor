@@ -2849,3 +2849,83 @@ describe('claude provider', () => {
     assert.equal('answeredBy' in out, false);
   });
 });
+
+describe('claude resume', () => {
+  const CLAUDE = { models: { review: 'claude/claude-haiku-5-5:high' } };
+
+  it('sends the original model and effort again on a resume', () => {
+    // A resume named no model, so nothing pinned the effort and the check for another model
+    // answering never ran.
+    const home = tmp('home');
+    writeConfig(home, CLAUDE);
+    const repo = reviewRepo('clauderesume');
+    const log = join(tmp('argv'), 'argv.log');
+    const bin = stubBin({ claude: claudeStub({ argvLog: log }) });
+
+    const first = runCli(['review', '--repo', repo], { home, bin });
+    assert.equal(first.sessionId, 'claude-sess-1', first.error);
+
+    const out = runCli(['resume', '--repo', repo, '--session', 'claude-sess-1', '--message', 'why?'], { home, bin });
+
+    assert.equal(out.ok, true, out.error);
+    assert.equal(out.model, 'claude-haiku-5-5:high');
+    const last = readFileSync(log, 'utf8').trim().split('\n').pop();
+    for (const f of [
+      '[--resume][claude-sess-1]',
+      '[--model][claude-haiku-5-5]',
+      '[--effort][high]',
+      '[--safe-mode]',
+      '[--restricted]',
+    ]) {
+      assert.ok(last.includes(f), `${f} in ${last}`);
+    }
+  });
+
+  it('keeps the newest model across several follow-ups', () => {
+    // The first matching run in folder order won, so a follow-up could go back to a model that an
+    // earlier --model had replaced. The middle resume runs from a second repository, whose history
+    // folder sorts after the first one and then before it: only the start time gets both right.
+    for (const second of ['zlater', 'aearlier']) {
+      const home = tmp('home');
+      writeConfig(home, CLAUDE);
+      const repo = reviewRepo('mfirst');
+      const other = reviewRepo(second);
+      const log = join(tmp('argv'), 'argv.log');
+      const bin = stubBin({ claude: claudeStub({ argvLog: log }) });
+      const resume = (dir, ...more) =>
+        runCli(['resume', '--repo', dir, '--session', 'claude-sess-1', '--message', 'why?', ...more], { home, bin });
+
+      const first = runCli(['review', '--repo', repo], { home, bin });
+      assert.equal(first.ok, true, first.error);
+      const switched = resume(other, '--model', 'claude-haiku-5-5:low');
+      assert.equal(switched.model, 'claude-haiku-5-5:low', switched.error);
+
+      const out = resume(repo);
+
+      assert.equal(out.ok, true, out.error);
+      const last = readFileSync(log, 'utf8').trim().split('\n').pop();
+      assert.ok(last.includes('[--effort][low]'), `${second}: ${last}`);
+    }
+  });
+
+  it('still sends no model on a resume for the other providers', () => {
+    // Only claude asks for its model again. The other CLIs keep the session's own model, and their
+    // resume argv and recorded model must not change.
+    const home = tmp('home');
+    writeConfig(home, { models: { review: 'codex/gpt-5.6-terra:high' } });
+    const repo = reviewRepo('codexnomodel');
+    const log = join(tmp('argv'), 'argv.log');
+    const bin = stubBin({ codex: codexStub({ argvLog: log }) });
+
+    const first = runCli(['review', '--repo', repo], { home, bin });
+    assert.equal(first.sessionId, 'codex-thread-1', first.error);
+
+    const out = runCli(['resume', '--repo', repo, '--session', 'codex-thread-1', '--message', 'why?'], { home, bin });
+
+    assert.equal(out.ok, true, out.error);
+    assert.equal(out.model, "(the resumed session's own model)");
+    const last = readFileSync(log, 'utf8').trim().split('\n').pop();
+    assert.ok(last.includes('[resume][codex-thread-1]'), last);
+    assert.equal(last.includes('[-m]'), false);
+  });
+});
