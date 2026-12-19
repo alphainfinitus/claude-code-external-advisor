@@ -2779,14 +2779,14 @@ describe('claude provider', () => {
 
     assert.equal(out.ok, false);
     assert.equal(out.result, 'stub review');
-    assert.deepEqual(out.answeredBy, ['claude-opus-5-5']);
+    assert.equal(out.answeredBy, 'claude-opus-5-5');
     assert.equal(
       out.error,
       'claude-fable-5-2 was asked for, but claude-opus-5-5 answered; the answer in `result` is not from the model you picked',
     );
     assert.equal(out.doNotRerun, true);
     const meta = JSON.parse(readFileSync(join(out.runDir, 'meta.json'), 'utf8'));
-    assert.deepEqual(meta.answeredBy, ['claude-opus-5-5']);
+    assert.equal(meta.answeredBy, 'claude-opus-5-5');
   });
 
   it('flags a wrap-up turn answered by another model', () => {
@@ -2798,9 +2798,32 @@ describe('claude provider', () => {
 
     assert.equal(out.ok, false);
     assert.equal(out.result, 'salvaged answer');
-    assert.deepEqual(out.answeredBy, ['claude-opus-5-5']);
+    assert.equal(out.answeredBy, 'claude-opus-5-5');
     assert.equal(out.budget.salvaged, true);
     assert.equal('lastAssistantText' in out, false);
+  });
+
+  it('names the real writer when only an earlier turn came from another model', () => {
+    // The label listed every other model seen, so an answer the picked model wrote in the wrap-up
+    // was blamed on the model that had only done the reading before it.
+    const { home, repo, bin } = setup('claudeearlier', {
+      calls: 50,
+      model: 'claude-opus-5-5',
+      resumeModel: 'claude-fable-5-2',
+    });
+
+    const out = runCli(['review', '--repo', repo, '--model', 'claude/claude-fable-5-2:high', '--max-calls', '2'], {
+      home,
+      bin,
+    });
+
+    assert.equal(out.ok, false);
+    assert.equal(out.answeredBy, 'claude-fable-5-2');
+    assert.equal(
+      out.error,
+      'claude-fable-5-2 was asked for and wrote the answer in `result`, but claude-opus-5-5 did part of the work before it',
+    );
+    assert.equal(out.doNotRerun, true);
   });
 
   it('accepts the same model under a dated or [1m] id', () => {

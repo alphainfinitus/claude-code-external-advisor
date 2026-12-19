@@ -1081,7 +1081,8 @@ function pruneRuns(dir, keep) {
  * first, which cursor, agy and claude all handle by aborting the turn and saving the session (agy
  * and claude still print a `result`), then SIGTERM and
  * SIGKILL if it does not exit. Only events the watcher marks `keep` are stored in `stdout`.
- * `models` in the result holds each distinct model the watcher named, in the order seen.
+ * `models` in the result holds each distinct model the watcher named, in the order seen, and
+ * `lastModel` the one named last, which can be one that was already seen earlier.
  *
  * `input`, when given, is written to the child's stdin, which is then closed. Runs never use it:
  * it is for claude's model list, which is a request over stdin.
@@ -1112,6 +1113,7 @@ function runAgent(bin, argv, cwd, timeoutSeconds, opts = {}) {
     let pending = '';
     const modelCalls = new Set();
     const models = new Set();
+    let lastModel = null;
     // Per run, never per provider: a salvage turn must not inherit the stopped run's state.
     const watchState = {};
     const timers = [];
@@ -1145,7 +1147,10 @@ function runAgent(bin, argv, cwd, timeoutSeconds, opts = {}) {
       if (w.text) lastText = w.text;
       if (w.toolCall) toolCalls++;
       if (w.modelCallId) modelCalls.add(w.modelCallId);
-      if (w.model) models.add(w.model);
+      if (w.model) {
+        models.add(w.model);
+        lastModel = w.model;
+      }
       if (w.usage) {
         streamedUsage = streamedUsage || {};
         for (const [k, v] of Object.entries(w.usage)) if (typeof v === 'number') streamedUsage[k] = (streamedUsage[k] || 0) + v;
@@ -1196,6 +1201,7 @@ function runAgent(bin, argv, cwd, timeoutSeconds, opts = {}) {
         streamedUsage,
         modelCalls: modelCalls.size,
         models: [...models],
+        lastModel,
         elapsedMs: Date.now() - started,
       });
     };
@@ -1909,7 +1915,8 @@ async function invoke({
         salvaged: Boolean(salvage && envelope.ok),
       }
     : null;
-  // An answer from another model fails the run but is still returned, labelled with who wrote it.
+  // Any work by another model fails the run. The answer is still returned, labelled with who wrote
+  // it: the last model seen, which is the one asked for when only earlier turns were another's.
   // Checked last, and only on a run that worked: a real error is never hidden, and the answer still
   // counts as salvaged and is not repeated as lastAssistantText.
   if (envelope.ok && model && p.otherModels) {
@@ -1917,11 +1924,13 @@ async function invoke({
     const { asked, others } = p.otherModels(model, answeredModels);
     if (others.length) {
       envelope.ok = false;
-      envelope.error = `${asked} was asked for, but ${others.join(' and ')} answered; the answer in \`result\` is not from the model you picked`;
-      envelope.answeredBy = others;
+      envelope.answeredBy = (salvage && salvage.lastModel) || res.lastModel;
+      envelope.error = others.includes(envelope.answeredBy)
+        ? `${asked} was asked for, but ${envelope.answeredBy} answered; the answer in \`result\` is not from the model you picked`
+        : `${asked} was asked for and wrote the answer in \`result\`, but ${others.join(' and ')} did part of the work before it`;
     }
   }
-  // Any stop or timeout already spent quota, and so did an answer from another model. Running it
+  // Any stop or timeout already spent quota, and so did a run another model worked on. Running it
   // again spends it again.
   const doNotRerun = Boolean(
     res.stoppedBy || res.timedOut || selfTimedOut || (salvage && salvage.timedOut) || envelope.answeredBy,
