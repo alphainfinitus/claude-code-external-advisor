@@ -31,7 +31,7 @@ import {
   writeFileSync,
 } from 'node:fs';
 import { homedir, tmpdir } from 'node:os';
-import { dirname, isAbsolute, join, resolve } from 'node:path';
+import { dirname, isAbsolute, join, relative, resolve, sep } from 'node:path';
 import { fileURLToPath } from 'node:url';
 
 const PLUGIN_DIR = dirname(fileURLToPath(import.meta.url));
@@ -195,7 +195,7 @@ function agyPrintTimeout(timeoutSeconds) {
  * `buildArgs` must produce a read-only invocation, and it returns the FULL argv including the
  * prompt, because the CLIs disagree about where the prompt goes. `web` is true when the job needs
  * the web. `alsoRead` lists more folders the model may need to read: the top of the repository when
- * the run starts below it, and on a resume the session's earlier run folders. Only claude reads
+ * wideTop() allows it, and on a resume the session's earlier run folders. Only claude reads
  * these two: the other CLIs get the same argv either way.
  * `readOnlyStrength` says how strong the read-only guard is: "dispatch" means the CLI refuses the
  * tool call or never offers the tool, "prompt" means the model is only told not to write.
@@ -774,7 +774,7 @@ const PROVIDERS = {
         }
       }
       if (res.code !== 0 || !Array.isArray(offered)) {
-        return { ok: false, models: [], raw: 'could not read the model list' };
+        return { ok: false, models: [], signedIn: true, error: 'the claude model list could not be read' };
       }
       // Keyed by id, because short names repeat a full id. `default` only repeats another entry,
       // under a label that names no model. An id that validateModel would refuse is left out, because
@@ -979,9 +979,10 @@ function resolveModel(cfg, job, override) {
  * A session has one run per follow-up. The newest run that named a model and worked wins, then the
  * newest that named one and exited 0, then the newest that named one, then the newest of all. A run
  * that worked comes first because a model id the CLI rejected is recorded too, and would be asked
- * for again on every later follow-up. So would a model that another one stood in for, and such a run
- * exits 0: only `answered: false` in its meta.json tells it apart. `model` is null when no run named
- * one: what meta.json holds then is a placeholder starting with "(".
+ * for again on every later follow-up. So would a model that another one stood in for. `answered` in
+ * meta.json says whether a run worked. The exit code does not: a stand-in exits 0, and a stopped run
+ * can exit with an error although its wrap-up answered. It decides only for a run without `answered`.
+ * `model` is null when no run named one: what meta.json holds then is a placeholder starting with "(".
  * Newest is by `startedAt`, because follow-ups can sit in different repos' folders, and folder
  * names do not sort by time across those and are only exact to the second.
  *
@@ -1015,7 +1016,7 @@ function findRunProvider(session) {
   }
   const named = found.filter((m) => typeof m.model === 'string' && m.model && !m.model.startsWith('('));
   const exitedOk = named.filter((m) => m.exitCode === 0);
-  const worked = exitedOk.filter((m) => m.answered !== false);
+  const worked = named.filter((m) => (m.answered === undefined ? m.exitCode === 0 : m.answered === true));
   const pool = [worked, exitedOk, named, found].find((runs) => runs.length);
   if (!pool) return null;
   const newest = pool.reduce((a, b) => (b.startedAt > a.startedAt ? b : a));
@@ -1076,6 +1077,40 @@ function git(repo, args, input) {
     return gitStrict(repo, args, input);
   } catch {
     return '';
+  }
+}
+
+/**
+ * The top of the repository that holds `dir`, or '' outside one. Only git's own newline is cut: a
+ * folder name may end in a space, and trim() would turn it into a path that does not exist.
+ */
+function repoTop(dir) {
+  return git(dir, ['rev-parse', '--show-toplevel']).replace(/\r?\n$/, '');
+}
+
+/**
+ * The top of the workspace's repository, as a list for `alsoRead`, when a run that starts below it
+ * may read all of it. A review needs that, because its diff covers the whole repository. Empty in
+ * two cases where reading more is not worth the risk:
+ * - The run has the web. Text hidden in a file could talk it into sending out what it read, so it
+ *   gets only the folder it was started in.
+ * - The top is the user's home folder or a folder above it. Some people keep their home folder in
+ *   git, and a run started anywhere below would be given all of it.
+ *
+ * It asks git about the workspace, never about `repo`: for a PR review that is the PR's copy, and
+ * the user's own checkout must stay out of reach. Real paths are compared, because git resolves
+ * symlinks and the others do not. A path that cannot be resolved means no widening, not a failed run.
+ */
+function wideTop(workspace, web) {
+  if (web) return [];
+  try {
+    const top = repoTop(workspace);
+    const [realTop, realStart, realHome] = [top, workspace, homedir()].map((p) => realpathSync.native(p));
+    const toHome = relative(realTop, realHome);
+    const holdsHome = toHome !== '..' && !toHome.startsWith(`..${sep}`);
+    return realTop === realStart || holdsHome ? [] : [top];
+  } catch {
+    return [];
   }
 }
 
@@ -1456,7 +1491,7 @@ function collectDiff(repo, base, maxBytes, baseLabel) {
   const label = base ? `${baseLabel || base}...HEAD (merge-base)` : 'uncommitted working tree (vs HEAD)';
   // Diff paths are relative to the top of the repository whatever the cwd, while a pathspec is
   // relative to the cwd, so with `--repo` a subdirectory the exclusions are run from the top.
-  const top = git(repo, ['rev-parse', '--show-toplevel']).trim() || repo;
+  const top = repoTop(repo) || repo;
   const excluded = generatedFiles(top, range);
   // Pathspec magic, so the stat and the body agree on what was left out.
   const spec = excluded.length
@@ -1902,6 +1937,9 @@ async function invoke({
     fail(`${p.bin} is not signed in`, { raw: String(probe.raw || '').slice(0, 1000), thenRun: p.loginHint });
   }
 
+  // Before the run folder exists, so nothing that goes wrong here can leave one without a meta.json.
+  const alsoRead = [...wideTop(ws, web), ...earlierRunDirs];
+
   const runDir = join(RUNS, slug(repo), `${runId()}-${verb}`);
   mkdirSync(runDir, { recursive: true });
   const packetPath = join(runDir, 'packet.md');
@@ -1913,12 +1951,6 @@ async function invoke({
   // worktree, and cleanup deletes it, so a write there would otherwise leave no trace at all.
   const guardBefore = treeFingerprint(repo);
   const wsGuardBefore = ws === repo ? null : treeFingerprint(ws);
-
-  // Asked of the workspace, never of `repo`: for a PR review that is the PR's copy, and the user's
-  // own checkout must stay out of reach. Compared as real paths, because git resolves symlinks.
-  const top = git(ws, ['rev-parse', '--show-toplevel']).trim();
-  const belowTop = top && realpathSync(top) !== realpathSync(ws);
-  const alsoRead = [...(belowTop ? [top] : []), ...earlierRunDirs];
 
   // Nothing but the packet path goes on the command line; the provider decides where it sits.
   const prompt = `Read the file ${packetPath} in full and follow its instructions exactly.`;

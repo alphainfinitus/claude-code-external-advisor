@@ -95,7 +95,9 @@ Say `turn on automatic mode for the external advisor` to start it, and `turn off
 
 - The advisor runs read-only, using its own CLI's guard. That is not a security boundary.
 - Some advisors can use the web. Text hidden in code someone else wrote could trick one into sending project content to a website. A Claude advisor can use the web only for `research`, so there the risk is a `research` run that reads your project, and its follow-ups. Adding `--scratch` avoids it, because the advisor then sees no project. Other providers have their own web access, which this plugin does not limit.
-- A Claude advisor can't change files or run commands, and it reads only your repository (or the PR's copy) and its own run folders. It reads the whole repository even if you start in a subfolder.
+- A Claude advisor can't change files or run commands, and it reads only your project (or the PR's copy) and its own run folders. If you start in a subfolder:
+  - `review`, `advise` and `consult` can read the whole repository, unless its top is your home folder or a folder above it.
+  - `research` reads only that subfolder, because it also has the web. Start it at the top of the repository to cover everything.
 - The plugin checks your repo before and after each run. If any file changed, the run fails, even if you made the change.
 - Runs usually take 2 to 10 minutes.
 - Usage bills your own account. Claude runs count against your Claude plan, and on some plans Fable bills usage credits without asking first.

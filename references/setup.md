@@ -40,9 +40,9 @@ interactively rather than making the user edit JSON:
      `env`) is not supported. The advisor ignores settings files on purpose, so it shows as not
      signed in. The user can sign in with `claude auth login`, or pick another provider.
    - **An `error` with no `thenRun` and no `installHint` is not about signing in.** Relay it as given,
-     don't send the user to sign in, and don't offer that provider below. `claude` has two: its
-     sign-in could not be checked, or the account's model ids are not supported, as on Amazon
-     Bedrock.
+     don't send the user to sign in, and don't offer that provider below. `claude` has three: its
+     sign-in could not be checked, its model list could not be read, or the account's model ids are
+     not supported, as on Amazon Bedrock.
 4. **Show every `warnings` string verbatim.** Do not paraphrase. `agy` warns when its global
    `toolPermission` setting is `always-proceed`, which means it auto-approves tool calls in
    headless runs, leaving plan mode as the only guard.
@@ -165,8 +165,9 @@ interactively rather than making the user edit JSON:
    the model is still handed the run directory, whose path sits under the plugin's state
    directory, inside the user's home, so it carries their username as well as the repository's
    name - and on `agy` and `codex` the workspace is only the process working directory, so nothing
-   stops a read outside it. On `claude`, reads are refused outside the workspace's repository and the
-   session's own run folders.
+   stops a read outside it. On `claude`, a `research` run reads only the folder it starts in and the
+   session's own run folders. The other jobs also read the rest of the repository, unless its top is
+   the user's home folder or above it.
 7. Write their picks into the config (`doctor` reports its exact path as `configPath`) as
    `"models": {"review": "<provider>/<model>", ...}`, then run
    `EXTERNAL_ADVISOR_HOME="<state dir>" node "<plugin dir>/run.mjs" sync-labels`,

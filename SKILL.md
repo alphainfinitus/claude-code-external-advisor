@@ -45,12 +45,18 @@ by both layers. Whether codex spawns its own subagents was not measured.
 On claude the model gets three tools: Read, Grep and Glob. A `research` run also gets WebSearch and
 WebFetch. Every run reads only these folders:
 
-- the whole repository, also when the run starts in a subfolder. For `review --pr` that is the PR's
-  copy, and for `research --scratch` the empty throwaway folder;
+- the folder it starts in. For `review --pr` that is the PR's copy, and for `research --scratch` the
+  empty throwaway folder;
+- on `review`, `advise` and `consult`, the whole repository, also when the run starts in a subfolder.
+  The exception is a repository whose top is the user's home folder or a folder above it: then only
+  the start folder;
 - its own run folder;
 - on a follow-up, the run folders of the same session that are still in the run history.
 
 Other reads were refused when measured (Claude Code 2.1.353, 2026-12-18).
+
+`research` has the web, so it never gets more than its start folder. Neither do its follow-ups. To
+cover the whole repository, start it at the top or pass `--repo <top>`.
 
 **Web access is a risk on code someone else wrote.** Text hidden in that code could trick an advisor
 with web access into sending project content to a website. On claude only `research` can use the web,
@@ -385,7 +391,9 @@ use your own WebSearch: a run costs minutes and real quota, which is not worth p
 - **`--scratch` still has to be run from inside a git repository.** The throwaway directory is all
   the model reads, but the repository is where the run is filed in the history, and it is what the
   write guard checks. Outside one the run is refused before anything is created.
-- Without `--scratch` the repository is the workspace, so file-based questions work with no setup.
+- Without `--scratch` the current folder is the workspace, so file-based questions work with no setup.
+  On `claude` it reads nothing outside that folder. For a question about the whole repository, start
+  it at the top or pass `--repo <top>`.
 - `treeChanged` on a scratch run means the repository moved **or** the throwaway directory did:
   both are fingerprinted, and the flag is the OR of the two. The envelope tells you which:
   `changedRoots` lists the paths that moved, and `guardViolation` names them in words. If only the
@@ -608,7 +616,7 @@ guard, untracked-only reviews, run-history isolation, both PR base-ref failures,
 all four providers end to end, the research verb's argument rules and scratch cleanup, the
 model-call budget, its salvage turn and its usage, the isolated provider home, and when the
 automatic mode reminder prints.
-160 tests. The suite stubs `gh`, `cursor-agent`, `agy`, `codex` and `claude` on PATH, so it needs
+167 tests. The suite stubs `gh`, `cursor-agent`, `agy`, `codex` and `claude` on PATH, so it needs
 no network and no account with any vendor. Run it after a Cursor, Antigravity, Codex or Claude Code
 upgrade, alongside re-checking what `--mode ask`, `--mode plan`, `-s read-only` and claude's
 `--tools` list actually block.

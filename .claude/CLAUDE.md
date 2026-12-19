@@ -19,7 +19,7 @@ duplicate either here.
 No build, no lint, no dependencies. The runner is stdlib-only Node (ESM, `.mjs`).
 
 ```bash
-node --test run.test.mjs                                         # full suite (~70s, 160 tests)
+node --test run.test.mjs                                         # full suite (~70s, 167 tests)
 node --test --test-name-pattern "write guard" run.test.mjs       # one describe/it by name
 node run.mjs doctor                                              # health check: binary, auth, live model list, resolved paths
 claude plugin validate . --strict                                # manifest check
@@ -116,10 +116,13 @@ records which:
   `--safe-mode` nor `--restricted`, and either one stopped it. Both are sent: the first also keeps
   the user's plugin tools out, the second also confines file reads to the workspace and the folders
   given with `--add-dir`. Those are the run directory, the top of the repository when the run starts
-  below it, and on a resume the session's earlier run folders. The top is asked of the workspace,
-  never of `repo`, so a PR review never reaches the user's checkout. The run folders come from where
-  each run was found, never from a path in `meta.json`. Never use plan mode here:
-  it answered a haiku run with sonnet while the `init` event still said haiku.
+  below it, and on a resume the session's earlier run folders. `wideTop()` leaves the top out in two
+  cases. One is a run that has the web (`research` and its follow-ups), because the whole repository
+  plus the web is the mix to avoid. The other is a top that is the user's home folder or above it.
+  The top is asked of the workspace, never of `repo`, so a PR review never reaches the user's
+  checkout. Its follow-up does: `resume` runs in the checkout, not in the PR's copy. The run folders
+  come from where each run was found, never from a path in `meta.json`. Never use plan mode here: it
+  answered a haiku run with sonnet while the `init` event still said haiku.
 
 Codex's resume path is the one mechanic worth knowing: `codex exec resume` accepts no `-s`, so the
 sandbox rides on `-c sandbox_mode="read-only"` there. That is re-sent even though the guard was
@@ -197,8 +200,9 @@ Ten are optional:
   JSON with `loggedIn: false`, because an unknown flag exits 1 too. `auth` and `listModels` may
   return an `error` for a failure that signing in would not fix: it replaces the "not signed in"
   text and the sign-in hint, in a run and in `doctor`. claude's `listModels` uses it when
-  `validateModel` would refuse every id, as on Amazon Bedrock. Its sign-in output and its
-  model-list reply hold account details (email, organization), so neither is ever passed on as `raw`.
+  the list cannot be read, and when `validateModel` would refuse every id, as on Amazon Bedrock. Its
+  sign-in output and its model-list reply hold account details (email, organization), so neither is
+  ever passed on as `raw`.
 - `otherModels(requested, answered)` — `{asked, others}`: which of the models that wrote messages
   are not the one asked for. claude has it, because Claude Code can answer with another model
   without failing. Any other model fails the run, and the envelope's `answeredBy` names the one
@@ -208,8 +212,9 @@ Ten are optional:
   never `modelUsage`: a web fetch uses haiku inside, which shows up only there.
 - `resendModelOnResume` — a flag, not a function. A resume that names no model asks again for the
   model and effort of the session's newest run that worked. Exit 0 does not prove that, because a run
-  another model worked on exits 0 too. So `invoke()` saves `answered` in `meta.json` for a provider
-  with this flag, and `false` there means the run did not work. claude has the flag: whether it keeps
+  another model worked on exits 0 too, and a stopped run can exit with an error although its wrap-up
+  answered. So `invoke()` saves `answered` in `meta.json` for a provider with this flag, and that
+  decides whether the run worked, whatever the exit code. claude has the flag: whether it keeps
   the effort on its own was not measured, and `otherModels` is only checked on a run that asked for a
   model.
 - `verifySession(requested, returned)`

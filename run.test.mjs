@@ -234,7 +234,7 @@ function codexStub({
  * that works, and null leaves the `result` text out. `brokenList` makes the model list unreadable.
  * `offered` replaces the listed models, and `authReply` is shell that replaces the sign-in answer.
  * `argvLog` and `envLog` record runs only, and `authLog` sign-in probes only, one line each, with
- * every argv element in brackets.
+ * every argv element in brackets. `abortExit` is the exit code after SIGINT.
  */
 function claudeStub({
   argvLog = '',
@@ -253,6 +253,7 @@ function claudeStub({
   resumeWorks = false,
   offered = null,
   authReply = '',
+  abortExit = 0,
 } = {}) {
   const sid = '"session_id":"claude-sess-1"';
   const assistant = (id, from, block, output) =>
@@ -332,7 +333,7 @@ function claudeStub({
           `exit ${errorExit}`,
         ]
       : [
-          `trap 'echo "${aborted.replaceAll('"', '\\"')}"; exit 0' INT`,
+          `trap 'echo "${aborted.replaceAll('"', '\\"')}"; exit ${abortExit}' INT`,
           `case " $* " in ${resumeWorks ? '*wrap-up.md*' : '*" --resume "*'})`,
           answer(resumeAnswer, resumeModel),
           '  exit 0 ;;',
@@ -2636,7 +2637,7 @@ function subfolder(repo) {
   const sub = join(repo, 'packages', 'api');
   mkdirSync(sub, { recursive: true });
   writeFileSync(join(sub, 'new.js'), 'export const y = 1\n');
-  return { sub, top: git(sub, 'rev-parse', '--show-toplevel').trim() };
+  return { sub, top: git(sub, 'rev-parse', '--show-toplevel').replace(/\n$/, '') };
 }
 
 describe('claude provider', () => {
@@ -2799,6 +2800,90 @@ describe('claude provider', () => {
     assert.equal(review.ok, true, review.error);
     assert.equal(scratchRun.ok, true, scratchRun.error);
     assert.deepEqual(readFileSync(log, 'utf8').trim().split('\n').map(addDirs), [[review.runDir], [scratchRun.runDir]]);
+  });
+
+  it('does not widen a research run or its follow-up to the whole repository', () => {
+    // Text hidden in a file could talk a run that has the web into sending out what it read, so it
+    // reads only the folder it was started in. The follow-up still gets the earlier run's folder.
+    const log = join(tmp('argv'), 'argv.log');
+    const { home, repo, bin } = setup('clauderesearchsub', { argvLog: log });
+    const { sub } = subfolder(repo);
+
+    const first = runCli(['research', '--repo', sub, '--question', 'q?'], { home, bin });
+    assert.equal(first.ok, true, first.error);
+    const out = runCli(['resume', '--repo', sub, '--session', 'claude-sess-1', '--message', 'why?'], { home, bin });
+    assert.equal(out.ok, true, out.error);
+
+    const lines = readFileSync(log, 'utf8').trim().split('\n');
+    assert.deepEqual(lines.map(toolFlags), [WEB_TOOLS, WEB_TOOLS]);
+    assert.deepEqual(lines.map(addDirs), [[first.runDir], [out.runDir, first.runDir]]);
+  });
+
+  it('never widens a run to the home folder or a folder above it', () => {
+    // Some people keep their home folder in git. A run started in a plain folder there would have
+    // been given all of it, keys and mail included.
+    for (const below of ['', 'users/me', '..me']) {
+      const log = join(tmp('argv'), 'argv.log');
+      const { home, repo, bin } = setup('claudehome', { argvLog: log });
+      const { sub } = subfolder(repo);
+      // Spelled through the temp folder's symlink on macOS, so a text compare would miss it.
+      const HOME = join(repo, below);
+      mkdirSync(HOME, { recursive: true });
+
+      const asked = consult(sub, { home, bin, env: { HOME } });
+      const reviewed = runCli(['review', '--repo', sub], { home, bin, env: { HOME } });
+
+      assert.equal(asked.ok, true, asked.error);
+      assert.equal(reviewed.ok, true, reviewed.error);
+      const dirs = readFileSync(log, 'utf8').trim().split('\n').map(addDirs);
+      assert.deepEqual(dirs, [[asked.runDir], [reviewed.runDir]], below);
+    }
+  });
+
+  it('still widens a consult in a repository inside the home folder', () => {
+    // That is where most repositories are, so the home folder rule must not reach them.
+    const log = join(tmp('argv'), 'argv.log');
+    const { home, repo, bin } = setup('claudeinhome', { argvLog: log });
+    const { sub, top } = subfolder(repo);
+
+    const out = consult(sub, { home, bin, env: { HOME: dirname(repo) } });
+
+    assert.equal(out.ok, true, out.error);
+    assert.deepEqual(addDirs(readFileSync(log, 'utf8')), [out.runDir, top]);
+  });
+
+  it('runs in a repository whose folder name ends in a space', () => {
+    // Trimming git's answer cut the space off too. The path then did not exist, and the run died on
+    // it after making a run folder, so that folder never got a meta.json.
+    const log = join(tmp('argv'), 'argv.log');
+    const { home, bin } = setup('claudespace', { argvLog: log });
+    const repo = join(tmp('spaceparent'), 'my repo ');
+    mkdirSync(repo);
+    initRepo(repo);
+    commit(repo, 'tracked.txt', 'before\n', 'init');
+    writeFileSync(join(repo, 'tracked.txt'), 'after\n');
+    const { sub, top } = subfolder(repo);
+
+    const out = runCli(['review', '--repo', sub], { home, bin });
+
+    assert.equal(out.ok, true, out.error);
+    assert.deepEqual(addDirs(readFileSync(log, 'utf8')), [out.runDir, top]);
+    assert.match(readFileSync(out.packetPath, 'utf8'), /\+after/, 'the diff must not come back empty');
+  });
+
+  it('runs without widening when the top of the repository cannot be resolved', () => {
+    // Reading more is an extra, so failing to work it out must not cost the run.
+    const log = join(tmp('argv'), 'argv.log');
+    const { home, repo, bin } = setup('claudenotop', { argvLog: log });
+    const real = execFileSync('/bin/sh', ['-c', 'command -v git'], { encoding: 'utf8' }).trim();
+    const lost = stubBin({
+      git: `case "$*" in 'rev-parse --show-toplevel') echo /no/such/folder ;; *) exec "${real}" "$@" ;; esac`,
+    });
+
+    const out = consult(subfolder(repo).sub, { home, bin: `${lost}:${bin}` });
+
+    assert.equal(out.ok, true, out.error);
+    assert.deepEqual(addDirs(readFileSync(log, 'utf8')), [out.runDir]);
   });
 
   it('sends no effort for a bare model id', () => {
@@ -2987,8 +3072,22 @@ describe('claude provider', () => {
 
     const out = runCli(['doctor'], { home, bin });
 
-    assert.equal(out.providers.claude.raw, 'could not read the model list');
+    assert.equal(out.providers.claude.error, 'the claude model list could not be read');
     assert.doesNotMatch(JSON.stringify(out), /secret/);
+  });
+
+  it('does not send a signed-in user to sign in when the model list cannot be read', () => {
+    // The sign-in check had just passed, yet doctor said "not signed in" with a login hint.
+    const home = tmp('home');
+    writeConfig(home, CLAUDE);
+    const claude = claudeStub({ brokenList: true });
+    const bin = stubBin({ 'cursor-agent': cursorStub(), agy: agyStub(), codex: codexStub(), claude });
+
+    const out = runCli(['doctor'], { home, bin });
+
+    assert.equal(out.ok, false, 'no model can be picked');
+    assert.equal(out.providers.claude.authenticated, true);
+    assert.doesNotMatch(JSON.stringify(out.providers.claude), /not signed in|auth login/);
   });
 
   it('reports why Claude Code failed, not just the exit code', () => {
@@ -3397,6 +3496,35 @@ describe('claude resume', () => {
 
       assert.equal(out.ok, true, out.error);
       assert.equal(out.model, 'claude-haiku-5-5:high');
+    }
+  });
+
+  it('goes by whether the model answered, not by the exit code', () => {
+    // A stopped run can exit with an error although its wrap-up answered, and a run can exit 0 with
+    // no good answer although only the picked model worked on it. The exit code gets both wrong.
+    const usageLimit = { diesAfter: 'half an answer', errorText: 'usage limit', errorExit: 0 };
+    for (const [stub, exitCode, model] of [
+      [{ calls: 50, resumeWorks: true, abortExit: 130 }, 130, 'claude-haiku-5-5:low'],
+      [usageLimit, 0, 'claude-haiku-5-5:high'],
+      [{ resumeAnswer: '' }, 0, 'claude-haiku-5-5:high'],
+    ]) {
+      const home = tmp('home');
+      writeConfig(home, CLAUDE);
+      const repo = reviewRepo('claudeexitcode');
+      const bin = stubBin({ claude: claudeStub() });
+      const resume = ['resume', '--repo', repo, '--session', 'claude-sess-1', '--message', 'why?'];
+
+      const first = runCli(['review', '--repo', repo], { home, bin });
+      assert.equal(first.ok, true, first.error);
+      const second = runCli([...resume, '--model', 'claude-haiku-5-5:low', '--max-calls', '2'], {
+        home,
+        bin: stubBin({ claude: claudeStub(stub) }),
+      });
+      assert.equal(second.ok, exitCode !== 0, second.error);
+      const meta = JSON.parse(readFileSync(join(second.runDir, 'meta.json'), 'utf8'));
+      assert.equal(meta.exitCode, exitCode);
+
+      assert.equal(runCli(resume, { home, bin }).model, model);
     }
   });
 
