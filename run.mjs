@@ -697,7 +697,16 @@ const PROVIDERS = {
       if (addDir) a.push('--add-dir', addDir);
       if (resume) a.push('--resume', resume);
       // After `--`, because --tools and --add-dir take several values and would swallow the prompt.
-      if (prompt) a.push('--', prompt);
+      // Claude Code's Read returns a long file in parts: 1,258 of 1,773 lines of a real advise packet
+      // (measured on 2.1.353 on 2026-12-19). The newest turns are at the end of that packet, so a
+      // model that stopped after the first part would advise on an old state. The sentence names only
+      // "that file", so a wrap-up turn is not told to read anything more than its one-line file.
+      if (prompt) {
+        a.push(
+          '--',
+          `${prompt} If that file comes back in parts, keep reading it with \`offset\` until its last line before you answer, because the newest part is at the end.`,
+        );
+      }
       return a;
     },
     // Exits 0 signed in, 1 signed out, in about 0.04s. Its output holds the user's email and

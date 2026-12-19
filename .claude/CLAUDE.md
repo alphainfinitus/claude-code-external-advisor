@@ -19,7 +19,7 @@ duplicate either here.
 No build, no lint, no dependencies. The runner is stdlib-only Node (ESM, `.mjs`).
 
 ```bash
-node --test run.test.mjs                                         # full suite (~70s, 145 tests)
+node --test run.test.mjs                                         # full suite (~70s, 146 tests)
 node --test --test-name-pattern "write guard" run.test.mjs       # one describe/it by name
 node run.mjs doctor                                              # health check: binary, auth, live model list, resolved paths
 claude plugin validate . --strict                                # manifest check
@@ -233,8 +233,10 @@ tell when it is running inside a subagent, which is why SKILL.md insists on `--c
   2026-09-06, so the rule had nothing to bite on there; that is one snapshot, not a guarantee.
 - Never offer `claude-fable-*` on `cursor` or `agy` (Cursor flags it NO ZDR; that note is
   Cursor-only). On `claude` it is allowed, once the user has heard about billing and retention.
-- Nothing but the packet path goes on the provider command line. Diffs, questions, and transcripts
-  go into `packet.md`. The salvage turn's wrap-up message goes in `wrap-up.md` the same way.
+- Nothing but the packet path and fixed text goes on the provider command line. Diffs, questions, and
+  transcripts go into `packet.md`. The salvage turn's wrap-up message goes in `wrap-up.md` the same
+  way. On `claude` the fixed text also says to read the file to its last line, because its Read
+  returns a long file in parts and the newest turns of an `advise` packet are at the end.
 - Truncation (diff or transcript over the configured byte cap) is always reported in the packet,
   never silent.
 - The lineage rule stops at `research`, which judges nothing Claude wrote. The `claude-fable-*` ban

@@ -2664,6 +2664,19 @@ describe('claude provider', () => {
     assert.doesNotMatch(L, /--allowedTools|WebSearch|WebFetch/);
   });
 
+  it('tells the model to read a long packet to its last line', () => {
+    // Read returned only the first 1,258 of 1,773 lines of a real advise packet. The newest turns
+    // are at the end, so a model that stopped there would advise on an old state.
+    const log = join(tmp('argv'), 'argv.log');
+    const { home, repo, bin } = setup('claudelongpacket', { argvLog: log });
+
+    const out = runCli(['review', '--repo', repo], { home, bin });
+
+    assert.equal(out.ok, true, out.error);
+    const L = readFileSync(log, 'utf8').trim();
+    assert.match(L, /packet\.md in full and follow its instructions exactly\. [^\]]*`offset`[^\]]*last line[^\]]*\]$/);
+  });
+
   it('gives consult no web tools', () => {
     // Each job starts its own run, so the check on review says nothing about this one. A consult
     // reads the project too, and could be talked into sending it to a website.
