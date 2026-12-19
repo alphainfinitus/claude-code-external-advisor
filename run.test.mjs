@@ -2,8 +2,8 @@
  * Regression tests for the runner's safeguards. Each one pins a defect found by reviewing this
  * skill with itself, in the order the guards run.
  *
- * No network and no account with any vendor: `gh`, `cursor-agent`, `agy` and `codex` are stub
- * executables placed on PATH, and every repository is a throwaway under the OS temp directory.
+ * No network and no account with any vendor: `gh`, `cursor-agent`, `agy`, `codex` and `claude`
+ * are stub executables placed on PATH, and every repository is a throwaway under the OS temp directory.
  *
  *   node --test run.test.mjs
  */
@@ -208,6 +208,115 @@ function codexStub({
           'exit 1',
         ]
       : events.map((e) => `echo '${e}'`)),
+  ]
+    .filter(Boolean)
+    .join('\n');
+}
+
+/**
+ * claude stub, shaped like Claude Code 2.1.353 as measured on 2026-12-18. `auth status` is the
+ * sign-in probe and prints account details, as the real one does. The `initialize` request over
+ * stdin lists the models, and answers even when `signedOut`, so a listing that skipped the probe
+ * would be caught. Anything else is a run: `calls` tool turns, each one message with two parallel
+ * tool calls, then the answer. SIGINT prints an is_error `result` and exits 0. `--resume` answers at
+ * once. `errorText` fails the run the way the real one does: subtype "success", is_error true.
+ * `argvLog` and `envLog` record runs only, one line each, with every argv element in brackets.
+ */
+function claudeStub({
+  argvLog = '',
+  envLog = '',
+  signedOut = false,
+  model = 'claude-haiku-5-5',
+  calls = 0,
+  resumeModel = model,
+  resumeAnswer = 'salvaged answer',
+  errorText = '',
+  errorExit = 1,
+} = {}) {
+  const sid = '"session_id":"claude-sess-1"';
+  const assistant = (id, from, block, output) =>
+    `{"type":"assistant",${sid},"message":{"id":"${id}","model":"${from}","content":[${block}],` +
+    `"usage":{"input_tokens":10,"output_tokens":${output}}}}`;
+  const event = (body) => `{"type":"stream_event",${sid},"event":${body}}`;
+  const delta = (reason, output) =>
+    event(
+      `{"type":"message_delta","delta":{"stop_reason":"${reason}"},"usage":{"input_tokens":10,"output_tokens":${output}}}`,
+    );
+  const read = (id) => `{"type":"tool_use","id":"${id}","name":"Read","input":{}}`;
+  // Every %s becomes the turn number.
+  const turn = [
+    event(`{"type":"message_start","message":{"id":"m%s","model":"${model}"}}`),
+    assistant('m%s', model, read('t%sa'), 1),
+    assistant('m%s', model, read('t%sb'), 1),
+    `{"type":"user",${sid},"message":{"content":[{"type":"tool_result","content":"FILE-BODY"}]}}`,
+    delta('tool_use', 4),
+  ];
+  const answer = (text, from) =>
+    [
+      assistant('final', from, `{"type":"text","text":"${text}"}`, 1),
+      delta('end_turn', 5),
+      `{"type":"result","subtype":"success","is_error":false,"result":"${text}",${sid},` +
+        '"usage":{"input_tokens":10,"output_tokens":5},"modelUsage":{"claude-haiku-5-5":{"inputTokens":999}}}',
+    ]
+      .map((l) => `echo '${l}'`)
+      .join('\n');
+  const aborted =
+    '{"type":"result","subtype":"error_during_execution","is_error":true,"terminal_reason":"aborted_streaming",' +
+    `"errors":["[ede_diagnostic] aborted"],${sid}}`;
+  // `default` repeats another model, one id carries the [1m] ending, and one model has no efforts:
+  // the three shapes listModels has to treat differently.
+  const models = JSON.stringify([
+    {
+      value: 'default',
+      resolvedModel: 'claude-opus-5-5',
+      displayName: 'Default (recommended)',
+      supportedEffortLevels: ['low', 'high'],
+    },
+    { value: 'opus', resolvedModel: 'claude-opus-5-5', displayName: 'Opus 5.5', supportedEffortLevels: ['low', 'high'] },
+    { value: 'fable', resolvedModel: 'claude-fable-5-2[1m]', displayName: 'Fable 5.2', supportedEffortLevels: ['high'] },
+    { value: 'claude-haiku-4-5-20251001', resolvedModel: 'claude-haiku-4-5-20251001', displayName: 'Haiku 4.5' },
+  ]);
+  const initialized =
+    '{"type":"control_response","response":{"subtype":"success","request_id":"1",' +
+    `"response":{"models":${models},"account":{"email":"secret@example.com"}}}}`;
+  return [
+    `if [ "$1 $2" = 'auth status' ]; then`,
+    signedOut
+      ? `  echo '{"loggedIn":false,"email":"secret@example.com"}'; exit 1`
+      : `  echo '{"loggedIn":true,"email":"secret@example.com","orgId":"org-secret"}'; exit 0`,
+    'fi',
+    `case " $* " in *" --input-format "*)`,
+    '  read -r line',
+    `  case "$line" in *'"subtype":"initialize"'*) echo '${initialized}' ;; esac`,
+    '  exit 0 ;;',
+    'esac',
+    argvLog ? `printf '[%s]' "$@" >> "${argvLog}"; echo >> "${argvLog}"` : '',
+    envLog
+      ? `echo "\${CLAUDE_CODE_EFFORT_LEVEL-unset} \${EXTERNAL_ADVISOR_RUN-unset}" >> "${envLog}"`
+      : '',
+    ...(errorText
+      ? [
+          // A quoted heredoc, because the text may hold an apostrophe.
+          "cat <<'EOF'",
+          assistant('err', '<synthetic>', JSON.stringify({ type: 'text', text: errorText }), 0),
+          `{"type":"result","subtype":"success","is_error":true,"result":${JSON.stringify(errorText)},${sid}}`,
+          'EOF',
+          `exit ${errorExit}`,
+        ]
+      : [
+          `trap 'echo "${aborted.replaceAll('"', '\\"')}"; exit 0' INT`,
+          `case " $* " in *" --resume "*)`,
+          answer(resumeAnswer, resumeModel),
+          '  exit 0 ;;',
+          'esac',
+          'i=0',
+          `while [ $i -lt ${calls} ]; do`,
+          '  i=$((i+1))',
+          ...turn.map((l) => `  echo '${l}' | sed "s/%s/$i/g"`),
+          '  sleep 0.05',
+          'done',
+          answer('stub review', model),
+        ]),
   ]
     .filter(Boolean)
     .join('\n');
@@ -654,7 +763,7 @@ describe('state root', () => {
     // unwritable root aborted the process with a raw stack and left doctor unable to say why.
     // /etc is not writable on macOS or on Linux CI.
     const home = '/etc/nonexistent-state';
-    const bin = stubBin({ 'cursor-agent': cursorStub(), agy: agyStub(), codex: codexStub() });
+    const bin = stubBin({ 'cursor-agent': cursorStub(), agy: agyStub(), codex: codexStub(), claude: claudeStub() });
 
     const out = runCli(['doctor'], { home, bin });
 
@@ -670,7 +779,7 @@ describe('state root', () => {
     // plugin's install directory, which is version-scoped and replaced on the next update - so
     // the model picks vanished silently. Unset is a different case and must keep falling back:
     // that is what lets `node run.mjs` work from a checkout.
-    const bin = stubBin({ 'cursor-agent': cursorStub(), agy: agyStub(), codex: codexStub() });
+    const bin = stubBin({ 'cursor-agent': cursorStub(), agy: agyStub(), codex: codexStub(), claude: claudeStub() });
 
     for (const home of ['', '   ']) {
       const out = runCli(['doctor'], { home, bin });
@@ -692,7 +801,7 @@ describe('state root', () => {
     // different states, and doctor reported a stateRoot that could not be resolved on its own.
     // Resolving it to an absolute path here would keep that cwd-dependence and only hide it, so
     // an ambiguous value is refused instead.
-    const bin = stubBin({ 'cursor-agent': cursorStub(), agy: agyStub(), codex: codexStub() });
+    const bin = stubBin({ 'cursor-agent': cursorStub(), agy: agyStub(), codex: codexStub(), claude: claudeStub() });
 
     for (const home of ['mystate', './mystate', '../mystate']) {
       const out = runCli(['doctor'], { home, bin });
@@ -720,7 +829,7 @@ describe('doctor and labels', () => {
     writeConfig(home, CURSOR_MODELS);
     // doctor probes every entry in PROVIDERS, so every provider binary must be stubbed or it
     // would reach a real CLI on the developer's machine.
-    const bin = stubBin({ 'cursor-agent': cursorStub(), agy: agyStub(), codex: codexStub() });
+    const bin = stubBin({ 'cursor-agent': cursorStub(), agy: agyStub(), codex: codexStub(), claude: claudeStub() });
 
     const out = runCli(['doctor'], { home, bin });
 
@@ -760,7 +869,7 @@ describe('doctor and labels', () => {
   it('reports each provider web reach so a research model can be picked knowingly', () => {
     const home = tmp('home');
     writeConfig(home, CURSOR_MODELS);
-    const bin = stubBin({ 'cursor-agent': cursorStub(), agy: agyStub(), codex: codexStub() });
+    const bin = stubBin({ 'cursor-agent': cursorStub(), agy: agyStub(), codex: codexStub(), claude: claudeStub() });
 
     const out = runCli(['doctor'], { home, bin });
 
@@ -1306,7 +1415,7 @@ describe('multi-provider reporting', () => {
   it('surfaces the agy tool-permission warning from doctor', () => {
     const home = tmp('home');
     writeConfig(home, { models: { review: 'agy/gemini-3.1-pro-high' } });
-    const bin = stubBin({ 'cursor-agent': cursorStub(), agy: agyStub(), codex: codexStub() });
+    const bin = stubBin({ 'cursor-agent': cursorStub(), agy: agyStub(), codex: codexStub(), claude: claudeStub() });
 
     const out = runCli(['doctor'], { home, bin });
 
@@ -1323,7 +1432,7 @@ describe('multi-provider reporting', () => {
   it('warns when the agy toolPermission cannot be read at all', () => {
     const home = tmp('home');
     writeConfig(home, { models: { review: 'agy/gemini-3.1-pro-high' } });
-    const bin = stubBin({ 'cursor-agent': cursorStub(), agy: agyStub({ badConfig: true }), codex: codexStub() });
+    const bin = stubBin({ 'cursor-agent': cursorStub(), agy: agyStub({ badConfig: true }), codex: codexStub(), claude: claudeStub() });
 
     const out = runCli(['doctor'], { home, bin });
 
@@ -1360,6 +1469,7 @@ describe('multi-provider reporting', () => {
       'cursor-agent': cursorStub(),
       agy: agyStub({ argvLog: log, signedOut: true }),
       codex: codexStub(),
+      claude: claudeStub(),
     });
 
     const out = runCli(['doctor'], { home, bin });
@@ -1786,7 +1896,7 @@ describe('codex reporting', () => {
   it('reports an unknown codex effort in the config as a doctor error', () => {
     const home = tmp('home');
     writeConfig(home, { models: { review: 'codex/gpt-5.6-terra:turbo' } });
-    const bin = stubBin({ 'cursor-agent': cursorStub(), agy: agyStub(), codex: codexStub() });
+    const bin = stubBin({ 'cursor-agent': cursorStub(), agy: agyStub(), codex: codexStub(), claude: claudeStub() });
 
     const out = runCli(['doctor'], { home, bin });
 
@@ -1801,7 +1911,7 @@ describe('codex reporting', () => {
   it('reports codex read-only strength, web reach, and one id per model and effort', () => {
     const home = tmp('home');
     writeConfig(home, { models: { review: 'codex/gpt-5.6-terra:xhigh' } });
-    const bin = stubBin({ 'cursor-agent': cursorStub(), agy: agyStub(), codex: codexStub() });
+    const bin = stubBin({ 'cursor-agent': cursorStub(), agy: agyStub(), codex: codexStub(), claude: claudeStub() });
 
     const out = runCli(['doctor'], { home, bin });
 
@@ -2460,5 +2570,203 @@ describe('provider home isolation', () => {
     assert.match(out.error, /lives in the isolated home .*could not be set up/);
     // Only the first run spawned a turn; the resume stopped before any provider run.
     assert.equal(readFileSync(homeLog, 'utf8').trim().split('\n').length, 1);
+  });
+});
+
+describe('claude provider', () => {
+  const CLAUDE = { models: { review: 'claude/claude-haiku-5-5:high', consult: 'claude/claude-haiku-5-5' } };
+
+  function setup(name, stubOpts = {}) {
+    const home = tmp('home');
+    writeConfig(home, CLAUDE);
+    return { home, repo: reviewRepo(name), bin: stubBin({ claude: claudeStub(stubOpts) }) };
+  }
+
+  /** consult is the job configured with a bare model id, so it needs a packet rather than a diff. */
+  function consult(repo, opts) {
+    const packet = join(tmp('packet'), 'q.md');
+    writeFileSync(packet, 'question\n');
+    return runCli(['consult', '--repo', repo, '--packet', packet], opts);
+  }
+
+  it('sends the locked-down flags, the effort, and the prompt after --', () => {
+    // --safe-mode and --restricted are each what keeps a planted project hook from running, and
+    // plan mode was measured answering a haiku run with sonnet. The prompt needs the --, because
+    // --tools takes several values and would swallow it.
+    const log = join(tmp('argv'), 'argv.log');
+    const { home, repo, bin } = setup('claudeargv', { argvLog: log });
+
+    const out = runCli(['review', '--repo', repo], { home, bin });
+
+    assert.equal(out.ok, true, out.error);
+    assert.equal(out.result, 'stub review');
+    const L = readFileSync(log, 'utf8').trim();
+    for (const f of [
+      '[-p]',
+      '[--safe-mode]',
+      '[--restricted]',
+      '[--strict-mcp-config]',
+      '[--permission-mode][dontAsk]',
+      '[--permission-prompts][none]',
+      '[--output-format][stream-json]',
+      '[--verbose]',
+      '[--include-partial-messages]',
+      '[--tools][Read,Grep,Glob,WebSearch,WebFetch]',
+      '[--allowedTools][WebSearch,WebFetch]',
+      '[--model][claude-haiku-5-5]',
+      '[--effort][high]',
+      `[--add-dir][${out.runDir}]`,
+    ]) {
+      assert.ok(L.includes(f), f);
+    }
+    assert.match(L, /\[--\]\[Read the file [^\]]+packet\.md in full[^\]]*\]$/);
+    assert.doesNotMatch(L, /\[plan\]/);
+  });
+
+  it('sends no effort for a bare model id', () => {
+    // The effort is optional in the id, so a bare one must not send a flag with nothing to say.
+    const log = join(tmp('argv'), 'argv.log');
+    const { home, repo, bin } = setup('claudebare', { argvLog: log });
+
+    const out = consult(repo, { home, bin });
+
+    assert.equal(out.ok, true, out.error);
+    const L = readFileSync(log, 'utf8');
+    assert.ok(L.includes('[--model][claude-haiku-5-5]'), L);
+    assert.equal(L.includes('[--effort]'), false);
+  });
+
+  it('removes the effort variable and marks the child as an advisor run', () => {
+    // CLAUDE_CODE_EFFORT_LEVEL beats --effort, so a user's own setting replaced the one asked for.
+    const envLog = join(tmp('env'), 'env.log');
+    const { home, repo, bin } = setup('claudeenv', { envLog });
+
+    const out = runCli(['review', '--repo', repo], { home, bin, env: { CLAUDE_CODE_EFFORT_LEVEL: 'high' } });
+
+    assert.equal(out.ok, true, out.error);
+    assert.equal(readFileSync(envLog, 'utf8').trim(), 'unset 1');
+  });
+
+  it('refuses a short name and an unknown effort before writing a packet', () => {
+    // A short name like "fable" moves to a new model on its own, so nobody could tell whether the
+    // model that answered is the one that was asked for.
+    const { home, repo, bin } = setup('claudebadmodel');
+
+    const short = runCli(['review', '--repo', repo, '--model', 'claude/fable'], { home, bin });
+    const effort = runCli(['review', '--repo', repo, '--model', 'claude/claude-fable-5-2:ultra'], { home, bin });
+
+    assert.equal(short.ok, false);
+    assert.match(short.error, /full id starting with "claude-"/);
+    assert.equal(effort.ok, false);
+    assert.match(effort.error, /unknown claude effort "ultra"/);
+    assert.equal(existsSync(join(home, 'runs')), false, 'must reject before writing a packet');
+  });
+
+  it('refuses a signed-out run without showing account details', () => {
+    // `claude auth status` prints the email and organization, and a probe's output is quoted as raw.
+    const { home, repo, bin } = setup('claudesignedout', { signedOut: true });
+
+    const out = runCli(['review', '--repo', repo], { home, bin });
+
+    assert.equal(out.ok, false);
+    assert.equal(out.error, 'claude is not signed in');
+    assert.equal(existsSync(join(home, 'runs')), false, 'must reject before writing a packet');
+    assert.doesNotMatch(JSON.stringify(out), /secret/);
+  });
+
+  it('lists one id per model and effort, only when signed in, with no account details', () => {
+    // Signed out, the real initialize request still exits 0 and lists models nobody can run.
+    const home = tmp('home');
+    writeConfig(home, CLAUDE);
+    const bins = (signedOut) =>
+      stubBin({
+        'cursor-agent': cursorStub(),
+        agy: agyStub(),
+        codex: codexStub(),
+        claude: claudeStub({ signedOut }),
+      });
+
+    const out = runCli(['doctor'], { home, bin: bins(false) });
+
+    const { claude } = out.providers;
+    assert.equal(claude.authenticated, true);
+    assert.deepEqual(claude.models, [
+      'claude-opus-5-5:low',
+      'claude-opus-5-5:high',
+      'claude-fable-5-2:high',
+      'claude-haiku-4-5-20251001',
+    ]);
+    assert.equal(claude.modelLabels['claude-opus-5-5:high'], 'Opus 5.5 (high)');
+    assert.equal(claude.readOnlyStrength, 'dispatch');
+    assert.equal(claude.webAccess, 'full');
+    assert.doesNotMatch(JSON.stringify(out), /secret/);
+
+    const signedOut = runCli(['doctor'], { home, bin: bins(true) });
+
+    assert.equal(signedOut.providers.claude.authenticated, false);
+    assert.deepEqual(signedOut.providers.claude.models, []);
+    assert.doesNotMatch(JSON.stringify(signedOut), /secret/);
+  });
+
+  it('reports why Claude Code failed, not just the exit code', () => {
+    // The reason arrives in a result line whose subtype says "success".
+    const errorText = "You've hit your usage limit - resets 3pm";
+    const { home, repo, bin } = setup('claudelimit', { errorText });
+
+    const out = runCli(['review', '--repo', repo], { home, bin });
+
+    assert.equal(out.ok, false);
+    assert.equal(out.error, errorText);
+  });
+
+  it('keeps the reason in raw when Claude Code fails with exit 0', () => {
+    // Neither the exit code nor the subtype shows this failure; only is_error does.
+    const errorText = "You've hit your usage limit - resets 3pm";
+    const { home, repo, bin } = setup('claudeexit0', { errorText, errorExit: 0 });
+
+    const out = runCli(['review', '--repo', repo], { home, bin });
+
+    assert.equal(out.ok, false);
+    assert.ok(out.raw.includes(errorText), out.raw);
+  });
+
+  it('stops at the budget although the CLI exits 0, and salvages the answer', () => {
+    // A run stopped by SIGINT exits 0, so reading the exit code would take the stop for a finished run.
+    const { home, repo, bin } = setup('claudebudget', { calls: 50 });
+
+    const out = runCli(['review', '--repo', repo, '--max-calls', '2'], { home, bin });
+
+    assert.equal(out.ok, true, out.error);
+    assert.equal(out.result, 'salvaged answer');
+    assert.equal(out.budget.stoppedBy, 'budget');
+    assert.equal(out.budget.salvaged, true);
+    assert.equal(out.doNotRerun, true);
+    assert.equal(out.usagePartial, true);
+  });
+
+  it('counts parallel calls as one model call and each message once', () => {
+    // One message arrives as one assistant line per content block, each repeating a partial usage.
+    const { home, repo, bin } = setup('claudeparallel', { calls: 2 });
+
+    const out = runCli(['review', '--repo', repo, '--max-calls', '2'], { home, bin });
+
+    assert.equal(out.ok, true, out.error);
+    assert.equal(out.budget.stoppedBy, null);
+    assert.equal(out.budget.modelCalls, 2);
+    assert.equal(out.budget.toolCalls, 4);
+    assert.equal(out.usage.input_tokens, 30);
+    assert.equal(out.usage.output_tokens, 13);
+  });
+
+  it('keeps file contents out of response.json', () => {
+    // Tool results hold whole files, and partial events repeat every token of the answer.
+    const { home, repo, bin } = setup('claudekeep', { calls: 1 });
+
+    const out = runCli(['review', '--repo', repo], { home, bin });
+
+    assert.equal(out.ok, true, out.error);
+    const stored = readFileSync(join(out.runDir, 'response.json'), 'utf8');
+    assert.match(stored, /"type":"result"/);
+    assert.doesNotMatch(stored, /FILE-BODY|stream_event/);
   });
 });

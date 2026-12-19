@@ -2,8 +2,8 @@
 /**
  * external-advisor runner.
  *
- * Invokes an external CLI coding agent in its read-only mode and returns a normalized JSON
- * envelope on stdout. Provider-specific argv lives in PROVIDERS so another
+ * Invokes another coding-agent CLI (cursor-agent, agy, codex or claude) in its read-only mode and
+ * returns a normalized JSON envelope on stdout. Provider-specific argv lives in PROVIDERS so another
  * CLI (gemini, say) can be added without touching run/guard/persistence logic.
  *
  * Usage:
@@ -134,6 +134,29 @@ function splitCodexEffort(model) {
     };
   }
   return { id: raw.slice(0, cut), effort: suffix, error: null };
+}
+
+/** The levels `claude --effort` takes, as `claude --help` lists them on Claude Code 2.1.353. */
+const CLAUDE_EFFORTS = ['low', 'medium', 'high', 'xhigh', 'max'];
+
+/**
+ * Splits a claude model id into `{id, effort, error}`, the same shape as splitCodexEffort:
+ * claude-fable-5-2:high, with the effort optional. Only full ids pass. A short name like "fable"
+ * moves to a new model on its own, so nobody could tell whether the model that answered is the one
+ * that was asked for.
+ */
+function splitClaudeEffort(model) {
+  const raw = model || '';
+  const cut = raw.lastIndexOf(':');
+  const id = cut < 0 ? raw : raw.slice(0, cut);
+  const effort = cut < 0 ? '' : raw.slice(cut + 1);
+  let error = null;
+  if (!id.startsWith('claude-')) {
+    error = `claude models need the full id starting with "claude-", like claude-fable-5-2; got "${raw}"`;
+  } else if (cut >= 0 && !CLAUDE_EFFORTS.includes(effort)) {
+    error = `unknown claude effort "${effort}" in model "${raw}"; valid efforts are ${CLAUDE_EFFORTS.join(', ')}`;
+  }
+  return error ? { id: raw, effort: '', error } : { id, effort, error };
 }
 
 /**
@@ -597,6 +620,171 @@ const PROVIDERS = {
       return returned === requested;
     },
   },
+  claude: {
+    bin: 'claude',
+    installHint: 'npm install -g @anthropic-ai/claude-code',
+    loginHint: 'claude auth login  (opens a browser; the user must run this themselves)',
+    readOnly: '--tools without any write or shell tool',
+    // The model is never given a tool that writes or runs a command, so there is no call to refuse.
+    readOnlyStrength: 'dispatch',
+    webAccess: 'full',
+    webNote: 'WebSearch and WebFetch both worked under these flags, measured on Claude Code 2.1.353 on 2026-12-18.',
+    // The user's own CLAUDE_CODE_EFFORT_LEVEL beats --effort (measured on 2.1.353 on 2026-12-18),
+    // so it would replace the effort the model id asked for. Node leaves an undefined variable out
+    // of the child's environment.
+    env: { CLAUDE_CODE_EFFORT_LEVEL: undefined },
+    // No `homeIsolation`: --safe-mode already keeps the user's plugins, hooks, MCP servers and
+    // CLAUDE.md out, and a moved config folder loses the sign-in (measured on 2.1.353).
+    validateModel(model) {
+      return splitClaudeEffort(model).error;
+    },
+    // Measured on 2.1.353 on 2026-12-18. Either of --safe-mode and --restricted stops a hook
+    // planted in the workspace, and with neither it ran. Both are sent: the first also keeps the
+    // user's plugin tools out, the second also confines file reads to the workspace and addDir.
+    // Never use plan mode here: it answered a haiku run with sonnet while `init` still said haiku.
+    // Workspace is the child process cwd. The `sandbox` config flag is ignored, as on agy and
+    // codex: there is no shell tool for it to restrict.
+    buildArgs({ model, addDir, resume, prompt }) {
+      const a = [
+        '-p',
+        '--safe-mode',
+        '--restricted',
+        '--strict-mcp-config',
+        '--permission-mode',
+        'dontAsk',
+        '--permission-prompts',
+        'none',
+        '--output-format',
+        'stream-json',
+        '--verbose',
+        // Assistant events carry partial output counts; the final ones are only in these events.
+        '--include-partial-messages',
+        '--tools',
+        'Read,Grep,Glob,WebSearch,WebFetch',
+        // The web tools need approval, and nobody is there to give it.
+        '--allowedTools',
+        'WebSearch,WebFetch',
+      ];
+      // A resume may name no model. Otherwise validateModel already refused a bad one, and
+      // reaching fail() here means a caller skipped the pre-flight check.
+      if (model) {
+        const { id, effort, error } = splitClaudeEffort(model);
+        if (error) fail(error);
+        a.push('--model', id);
+        if (effort) a.push('--effort', effort);
+      }
+      if (addDir) a.push('--add-dir', addDir);
+      if (resume) a.push('--resume', resume);
+      // After `--`, because --tools and --add-dir take several values and would swallow the prompt.
+      if (prompt) a.push('--', prompt);
+      return a;
+    },
+    // Exits 0 signed in, 1 signed out, in about 0.04s. Its output holds the user's email and
+    // organization, so it is never passed on.
+    async auth(run) {
+      const res = await run(['auth', 'status']);
+      return { ok: res.code === 0, raw: 'not signed in' };
+    },
+    // The `initialize` control request lists the models without a model call. Sign-in is asked
+    // first because a signed-out CLI still exits 0 here and lists five models (measured on 2.1.353
+    // on 2026-12-18). The reply also has an `account` part, so it is never quoted, not even on
+    // failure.
+    async listModels(run) {
+      const signedIn = await this.auth(run);
+      if (!signedIn.ok) return { ok: false, models: [], raw: signedIn.raw };
+      const res = await run(
+        [
+          '-p',
+          '--safe-mode',
+          '--restricted',
+          '--strict-mcp-config',
+          '--input-format',
+          'stream-json',
+          '--output-format',
+          'stream-json',
+          '--verbose',
+        ],
+        '{"type":"control_request","request_id":"1","request":{"subtype":"initialize"}}\n',
+      );
+      let offered = null;
+      for (const line of res.stdout.split('\n')) {
+        try {
+          const o = JSON.parse(line);
+          if (o.type === 'control_response') offered = o.response.response.models;
+        } catch {
+          // Not JSON, or a reply in another shape. `offered` stays unset, which is the failure below.
+        }
+      }
+      if (res.code !== 0 || !Array.isArray(offered)) {
+        return { ok: false, models: [], raw: 'could not read the model list' };
+      }
+      // Keyed by id, because short names repeat a full id. `default` only repeats another entry,
+      // under a label that names no model.
+      const models = new Map();
+      for (const m of offered) {
+        if (!m || !m.resolvedModel || m.value === 'default') continue;
+        const id = m.resolvedModel.replace(/\[1m\]$/, '');
+        const label = m.displayName || id;
+        const efforts = m.supportedEffortLevels || [];
+        // One id per model x effort, and a bare id only for a model with no efforts, as on codex.
+        const rows = efforts.length ? efforts.map((e) => [`${id}:${e}`, `${label} (${e})`]) : [[id, label]];
+        for (const [key, name] of rows) if (!models.has(key)) models.set(key, name);
+      }
+      const list = [...models];
+      return { ok: true, models: list, raw: list.map(([id, label]) => `${id}\t${label}`).join('\n') };
+    },
+    // Reads one stream-json event for the budget watchdog. Measured on 2.1.353 on 2026-12-18: one
+    // message.id is one model call, and it arrives as one `assistant` event per content block, so
+    // parallel tool calls share the id. Each of those events repeats a usage whose output count is
+    // partial, so usage comes from `message_delta` alone, which has the final counts once per
+    // message. `model` is the model that really wrote the message: `init` was seen naming another.
+    // "<synthetic>" marks Claude Code's own error messages. `keep` drops tool results, which hold
+    // whole files, and the partial events.
+    watch(o) {
+      const message = o.type === 'assistant' && o.message && typeof o.message === 'object' ? o.message : null;
+      const blocks = message && Array.isArray(message.content) ? message.content : [];
+      // Only turns that call tools count toward the budget, as on cursor.
+      const toolCall = blocks.some((b) => b && b.type === 'tool_use');
+      const delta = o.type === 'stream_event' && o.event && o.event.type === 'message_delta' ? o.event : null;
+      return {
+        sessionId: o.session_id || null,
+        toolCall,
+        modelCallId: toolCall ? message.id || null : null,
+        usage: (delta && delta.usage) || null,
+        text: message ? blocks.map((b) => (b && b.type === 'text' && b.text) || '').join('') : null,
+        model: message && message.model !== '<synthetic>' ? message.model || null : null,
+        keep: o.type === 'assistant' || o.type === 'result' || (o.type === 'system' && o.subtype === 'init'),
+      };
+    },
+    // Only `is_error` can be trusted. Measured on 2.1.353 on 2026-12-18: a run stopped by SIGINT
+    // exits 0, and a bad model id comes back with subtype "success". A stopped run has no `result`
+    // text, only `errors`.
+    parse(stdout) {
+      const lines = stdout.trim().split('\n').filter(Boolean);
+      for (let i = lines.length - 1; i >= 0; i--) {
+        let o;
+        try {
+          o = JSON.parse(lines[i]);
+        } catch {
+          continue;
+        }
+        if (!o || o.type !== 'result') continue;
+        const reason = o.result || (Array.isArray(o.errors) && o.errors.join('; ')) || o.subtype;
+        return {
+          ok: !o.is_error,
+          text: o.result,
+          sessionId: o.session_id || null,
+          // Covers this run only. `modelUsage` adds up across resumes, so it is not read.
+          usage: o.usage || null,
+          error: o.is_error ? String(reason || 'Claude Code reported an error') : null,
+        };
+      }
+      return null;
+    },
+    verifySession(requested, returned) {
+      return returned === requested;
+    },
+  },
 };
 
 /**
@@ -880,15 +1068,28 @@ function pruneRuns(dir, keep) {
  * in sequence (agy's tool steps do not name the model turn that issued them). The session id is
  * taken from the first event that has one, distinct model calls are counted, and the run is
  * stopped once it starts call `maxModelCalls + 1` or reaches `softSeconds`. A stop is SIGINT
- * first, which cursor and agy both handle by aborting the turn and saving the session (agy still
- * prints its `result`), then SIGTERM and
+ * first, which cursor, agy and claude all handle by aborting the turn and saving the session (agy
+ * and claude still print a `result`), then SIGTERM and
  * SIGKILL if it does not exit. Only events the watcher marks `keep` are stored in `stdout`.
+ *
+ * `input`, when given, is written to the child's stdin, which is then closed. Runs never use it:
+ * it is for claude's model list, which is a request over stdin.
  */
 function runAgent(bin, argv, cwd, timeoutSeconds, opts = {}) {
-  const { env, watch, maxModelCalls, softSeconds } = opts;
+  const { env, watch, maxModelCalls, softSeconds, input } = opts;
   return new Promise((resolveP) => {
     const started = Date.now();
-    const child = spawn(bin, argv, { cwd, env: env || process.env, stdio: ['ignore', 'pipe', 'pipe'] });
+    const child = spawn(bin, argv, {
+      cwd,
+      env: env || process.env,
+      stdio: [input === undefined ? 'ignore' : 'pipe', 'pipe', 'pipe'],
+    });
+    if (input !== undefined) {
+      // A child that exits without reading closes the pipe, and an unhandled EPIPE would end the
+      // runner. Its exit code already says what went wrong.
+      child.stdin.on('error', () => {});
+      child.stdin.end(input);
+    }
     let stdout = '';
     let stderr = '';
     let timedOut = false;
@@ -1036,10 +1237,11 @@ function whichBin(bin) {
 
 /**
  * The runner handed to a provider's listModels() and warnings(): same bin, same cwd, 60s cap.
- * It takes a full argv, so those helpers place their own prompt the way their CLI needs it.
+ * It takes a full argv, so those helpers place their own prompt the way their CLI needs it, and
+ * optionally the text to send on stdin.
  */
 function providerRunner(provider, cwd, env) {
-  return (argv) => runAgent(provider.bin, argv, cwd, 60, { env });
+  return (argv, input) => runAgent(provider.bin, argv, cwd, 60, { env, input });
 }
 
 /**
@@ -1575,7 +1777,9 @@ async function invoke({
   });
   // The soft deadline leaves room for the wrap-up turn inside the same timeoutSeconds.
   const softSeconds = budget ? timeoutSeconds - Math.min(120, timeoutSeconds * 0.25) : null;
-  const runEnv = p.env ? { ...home.env, ...p.env } : home.env;
+  // EXTERNAL_ADVISOR_RUN tells a hook that it is running inside an advisor, so an advisor that
+  // loads the user's hooks is never told to ask an advisor itself.
+  const runEnv = { ...home.env, ...p.env, EXTERNAL_ADVISOR_RUN: '1' };
   const startedAt = new Date().toISOString();
   const res = await runAgent(p.bin, argv, ws, timeoutSeconds, {
     env: runEnv,
