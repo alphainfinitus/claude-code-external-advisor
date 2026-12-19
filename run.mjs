@@ -1335,10 +1335,40 @@ function buildEnvelope(provider, res, timeoutSeconds, resume) {
   return { ok: true, result: parsed.text, sessionId: parsed.sessionId, usage: parsed.usage || null };
 }
 
-function readPrompt(name) {
+/**
+ * The one sentence per prompt file that is false when the advisor is Claude too, as `[from, to]`.
+ * `from` is the file's exact text, line breaks included. research has no such sentence.
+ */
+const CLAUDE_PROMPT_SWAPS = {
+  review: [
+    `You were chosen because you are a *different model* — your value here
+is that you have not seen the reasoning that produced this code, so you have no reason to
+find it convincing.`,
+    'You did not do this work and have no stake in it: you have not seen the reasoning that produced this code, so you have no reason to find it convincing.',
+  ],
+  advise: [
+    `You were chosen because you are a different model — you have
+none of that agent's habits, and none of its investment in its own approach.`,
+    'You did not do this work and have no stake in its approach.',
+  ],
+  consult: [
+    `You were chosen because you are a *different model*: the value you add is
+independent judgement, not agreement.`,
+    'You did not do this work and have no stake in its approach: the value you add is independent judgement, not agreement.',
+  ],
+};
+
+/** Loads `prompts/<name>.md`. Only a `claude` run gets its sentence from CLAUDE_PROMPT_SWAPS. */
+function readPrompt(name, provider) {
   const p = join(PLUGIN_DIR, 'prompts', `${name}.md`);
   if (!existsSync(p)) fail(`missing prompt template: ${p}`);
-  return readFileSync(p, 'utf8');
+  const text = readFileSync(p, 'utf8');
+  const swap = provider === 'claude' && CLAUDE_PROMPT_SWAPS[name];
+  if (!swap) return text;
+  const [from, to] = swap;
+  // Fails rather than sending the old sentence: a reworded prompt would bring the false claim back.
+  if (!text.includes(from)) fail(`prompts/${name}.md changed; update CLAUDE_PROMPT_SWAPS`);
+  return text.replace(from, to);
 }
 
 /**
@@ -2271,8 +2301,9 @@ async function main() {
           : pr
             ? [pr.title, pr.body].filter(Boolean).join('\n\n')
             : '(none supplied)';
+      const picked = resolveModel(cfg, 'review', args.model);
       const body = [
-        readPrompt('review'),
+        readPrompt('review', picked.provider),
         '',
         '---',
         '',
@@ -2316,7 +2347,6 @@ async function main() {
             : ['(Only the lock and generated files listed above changed.)']),
         '',
       ].join('\n');
-      const picked = resolveModel(cfg, 'review', args.model);
       return await invoke({
         cfg,
         verb: 'review',
@@ -2368,8 +2398,9 @@ async function main() {
       args.question && args.question !== true
         ? args.question
         : 'No specific question - give the agent your general assessment of how this work is going.';
+    const picked = resolveModel(cfg, 'advise', args.model);
     const body = [
-      readPrompt('advise'),
+      readPrompt('advise', picked.provider),
       '',
       '---',
       '',
@@ -2393,7 +2424,6 @@ async function main() {
     if (source.kind === 'transcript') {
       extraMeta.contextWarning = `Auto-forwarded the transcript for session ${source.sessionId} (last activity ${source.ageSeconds}s ago). If this is running inside a subagent, that is the PARENT conversation, not your own work - discard this answer and re-run with --context <file>.`;
     }
-    const picked = resolveModel(cfg, 'advise', args.model);
     return invoke({
       cfg,
       verb: 'advise',
@@ -2411,8 +2441,8 @@ async function main() {
     const packetFile = args.packet;
     if (!packetFile || packetFile === true) fail('consult requires --packet <file>');
     if (!existsSync(packetFile)) fail(`packet file not found: ${packetFile}`);
-    const body = [readPrompt('consult'), '', '---', '', readFileSync(packetFile, 'utf8'), ''].join('\n');
     const picked = resolveModel(cfg, 'consult', args.model);
+    const body = [readPrompt('consult', picked.provider), '', '---', '', readFileSync(packetFile, 'utf8'), ''].join('\n');
     return invoke({
       cfg,
       verb: 'consult',

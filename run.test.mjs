@@ -2856,6 +2856,44 @@ describe('claude provider', () => {
     assert.equal(out.ok, true, out.error);
     assert.equal('answeredBy' in out, false);
   });
+
+  /** The packet each job with a "different model" sentence in its prompt sends to `model`. */
+  function packets(name, model, bin) {
+    const home = tmp('home');
+    writeConfig(home, { models: { review: model, advise: model, consult: model } });
+    const repo = reviewRepo(name);
+    const context = join(tmp('context'), 'story.md');
+    writeFileSync(context, 'what happened so far\n');
+    const runs = {
+      review: runCli(['review', '--repo', repo], { home, bin }),
+      advise: runCli(['advise', '--repo', repo, '--context', context], { home, bin }),
+      consult: consult(repo, { home, bin }),
+    };
+    return Object.entries(runs).map(([verb, out]) => {
+      assert.equal(out.ok, true, `${verb}: ${out.error}`);
+      return [verb, readFileSync(out.packetPath, 'utf8')];
+    });
+  }
+
+  it('does not tell a Claude advisor that it is a different model', () => {
+    // The prompts say "you were chosen because you are a different model", which is false when
+    // Claude wrote the work too.
+    const bin = stubBin({ claude: claudeStub() });
+
+    for (const [verb, packet] of packets('claudeprompt', 'claude/claude-haiku-5-5', bin)) {
+      assert.doesNotMatch(packet, /different\s+model/i, verb);
+      assert.match(packet, /You did not do this work/, verb);
+    }
+  });
+
+  it('leaves the prompt text of other providers alone', () => {
+    // The swap is for Claude only: for every other provider the original sentence is true.
+    const bin = stubBin({ 'cursor-agent': cursorStub() });
+
+    for (const [verb, packet] of packets('cursorprompt', 'cursor/m1', bin)) {
+      assert.ok(packet.startsWith(readFileSync(join(PLUGIN_DIR, 'prompts', `${verb}.md`), 'utf8')), verb);
+    }
+  });
 });
 
 describe('claude resume', () => {
