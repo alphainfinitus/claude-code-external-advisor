@@ -2908,6 +2908,32 @@ describe('claude resume', () => {
     }
   });
 
+  it('does not remember a model that the CLI rejected', () => {
+    // A failed resume is recorded under the model it asked for, so one mistyped --model was sent
+    // again on every later follow-up, which failed although it named no model.
+    const home = tmp('home');
+    writeConfig(home, CLAUDE);
+    const repo = reviewRepo('claudetypo');
+    const log = join(tmp('argv'), 'argv.log');
+    const bin = stubBin({ claude: claudeStub({ argvLog: log }) });
+    const rejecting = stubBin({ claude: claudeStub({ errorText: 'model not found: claude-typo-9' }) });
+    const resume = ['resume', '--repo', repo, '--session', 'claude-sess-1', '--message', 'why?'];
+
+    const first = runCli(['review', '--repo', repo], { home, bin });
+    assert.equal(first.ok, true, first.error);
+    const typo = runCli([...resume, '--model', 'claude-typo-9'], { home, bin: rejecting });
+    assert.equal(typo.ok, false);
+    // Without the session id the failed run would not be found at all, and this would prove nothing.
+    assert.equal(typo.sessionId, 'claude-sess-1');
+
+    const out = runCli(resume, { home, bin });
+
+    assert.equal(out.ok, true, out.error);
+    const last = readFileSync(log, 'utf8').trim().split('\n').pop();
+    assert.ok(last.includes('[--model][claude-haiku-5-5]'), last);
+    assert.ok(last.includes('[--effort][high]'), last);
+  });
+
   it('still sends no model on a resume for the other providers', () => {
     // Only claude asks for its model again. The other CLIs keep the session's own model, and their
     // resume argv and recorded model must not change.

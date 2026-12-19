@@ -917,8 +917,10 @@ function resolveModel(cfg, job, override) {
  * valid on the CLI that created it, so resume must not guess. The run's `scratch` flag comes back
  * with it, because a scratch run is the one kind resume cannot reproduce.
  *
- * A session has one run per follow-up, so the newest run that named a model wins, or the newest of
- * all when none did. `model` is null then: what meta.json holds is a placeholder starting with "(".
+ * A session has one run per follow-up. The newest run that named a model and exited 0 wins, then
+ * the newest that named one, then the newest of all. Exit 0 comes first because a model id the CLI
+ * rejected is recorded too, and would be asked for again on every later follow-up. `model` is null
+ * when no run named one: what meta.json holds then is a placeholder starting with "(".
  * Newest is by `startedAt`, because follow-ups can sit in different repos' folders, and folder
  * names do not sort by time across those and are only exact to the second.
  */
@@ -939,9 +941,11 @@ function findRunProvider(session) {
       } catch {}
     }
   }
-  if (!found.length) return null;
-  const named = found.filter((m) => m.model && !m.model.startsWith('('));
-  const newest = (named.length ? named : found).reduce((a, b) => (b.startedAt > a.startedAt ? b : a));
+  const named = found.filter((m) => typeof m.model === 'string' && m.model && !m.model.startsWith('('));
+  const worked = named.filter((m) => m.exitCode === 0);
+  const pool = [worked, named, found].find((runs) => runs.length);
+  if (!pool) return null;
+  const newest = pool.reduce((a, b) => (b.startedAt > a.startedAt ? b : a));
   return {
     provider: newest.provider,
     model: named.length ? newest.model : null,
