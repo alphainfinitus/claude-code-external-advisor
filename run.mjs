@@ -202,10 +202,13 @@ function agyPrintTimeout(timeoutSeconds) {
  * configured with and setup has to say what that CLI can reach before someone picks it.
  * `parse` returns the normalized {ok, text, sessionId, usage, error}, so nothing downstream knows
  * which CLI ran.
- * Four hooks are optional. `validateModel(model)` returns a user-facing error string, or null,
+ * Five hooks are optional. `validateModel(model)` returns a user-facing error string, or null,
  * for a model id this CLI cannot run; it is checked before any run directory exists.
  * `auth(run)` returns {ok, raw} for CLIs that can answer "signed in?" more cheaply than
  * listModels; a provider without one uses listModels as its probe.
+ * `otherModels(requested, answered)` takes the model asked for and the ids `watch` saw writing
+ * messages, and returns {asked, others}: the requested id without its effort, and the answered ids
+ * that are a different model.
  * `verifySession(requested, returned)` and `warnings(run)` are the other two. `watch(event, state)`,
  * `env`, `selfTimeout` and `homeIsolation` are described where cursor and agy define them.
  */
@@ -637,6 +640,13 @@ const PROVIDERS = {
     // CLAUDE.md out, and a moved config folder loses the sign-in (measured on 2.1.353).
     validateModel(model) {
       return splitClaudeEffort(model).error;
+    },
+    // Claude Code can answer with another model without failing, as when Fable falls back to Opus.
+    // A [1m] ending or a date only spells the same model another way.
+    otherModels(requested, answered) {
+      const base = (id) => id.replace(/\[1m\]$/, '').replace(/-\d{8}$/, '');
+      const asked = splitClaudeEffort(requested).id;
+      return { asked, others: answered.filter((id) => base(id) !== base(asked)) };
     },
     // Measured on 2.1.353 on 2026-12-18. Either of --safe-mode and --restricted stops a hook
     // planted in the workspace, and with neither it ran. Both are sent: the first also keeps the
@@ -1071,6 +1081,7 @@ function pruneRuns(dir, keep) {
  * first, which cursor, agy and claude all handle by aborting the turn and saving the session (agy
  * and claude still print a `result`), then SIGTERM and
  * SIGKILL if it does not exit. Only events the watcher marks `keep` are stored in `stdout`.
+ * `models` in the result holds each distinct model the watcher named, in the order seen.
  *
  * `input`, when given, is written to the child's stdin, which is then closed. Runs never use it:
  * it is for claude's model list, which is a request over stdin.
@@ -1100,6 +1111,7 @@ function runAgent(bin, argv, cwd, timeoutSeconds, opts = {}) {
     let streamedUsage = null;
     let pending = '';
     const modelCalls = new Set();
+    const models = new Set();
     // Per run, never per provider: a salvage turn must not inherit the stopped run's state.
     const watchState = {};
     const timers = [];
@@ -1133,6 +1145,7 @@ function runAgent(bin, argv, cwd, timeoutSeconds, opts = {}) {
       if (w.text) lastText = w.text;
       if (w.toolCall) toolCalls++;
       if (w.modelCallId) modelCalls.add(w.modelCallId);
+      if (w.model) models.add(w.model);
       if (w.usage) {
         streamedUsage = streamedUsage || {};
         for (const [k, v] of Object.entries(w.usage)) if (typeof v === 'number') streamedUsage[k] = (streamedUsage[k] || 0) + v;
@@ -1182,6 +1195,7 @@ function runAgent(bin, argv, cwd, timeoutSeconds, opts = {}) {
         toolCalls,
         streamedUsage,
         modelCalls: modelCalls.size,
+        models: [...models],
         elapsedMs: Date.now() - started,
       });
     };
@@ -1895,8 +1909,23 @@ async function invoke({
         salvaged: Boolean(salvage && envelope.ok),
       }
     : null;
-  // Any stop or timeout already spent quota. Running it again spends it again.
-  const doNotRerun = Boolean(res.stoppedBy || res.timedOut || selfTimedOut || (salvage && salvage.timedOut));
+  // An answer from another model fails the run but is still returned, labelled with who wrote it.
+  // Checked last, and only on a run that worked: a real error is never hidden, and the answer still
+  // counts as salvaged and is not repeated as lastAssistantText.
+  if (envelope.ok && model && p.otherModels) {
+    const answeredModels = [...new Set([...res.models, ...(salvage ? salvage.models : [])])];
+    const { asked, others } = p.otherModels(model, answeredModels);
+    if (others.length) {
+      envelope.ok = false;
+      envelope.error = `${asked} was asked for, but ${others.join(' and ')} answered; the answer in \`result\` is not from the model you picked`;
+      envelope.answeredBy = others;
+    }
+  }
+  // Any stop or timeout already spent quota, and so did an answer from another model. Running it
+  // again spends it again.
+  const doNotRerun = Boolean(
+    res.stoppedBy || res.timedOut || selfTimedOut || (salvage && salvage.timedOut) || envelope.answeredBy,
+  );
 
   const meta = {
     verb,
@@ -1922,6 +1951,7 @@ async function invoke({
     usagePartial,
     isolated: home.isolated,
     budget: budgetReport,
+    ...(envelope.answeredBy ? { answeredBy: envelope.answeredBy } : {}),
     startedAt,
     ...(extraMeta || {}),
   };

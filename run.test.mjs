@@ -2769,4 +2769,60 @@ describe('claude provider', () => {
     assert.match(stored, /"type":"result"/);
     assert.doesNotMatch(stored, /FILE-BODY|stream_event/);
   });
+
+  it('fails but still returns the answer when another model wrote it', () => {
+    // Claude Code can fall back to another model without saying so, and the answer then passed as
+    // the picked model's own.
+    const { home, repo, bin } = setup('claudefallback', { model: 'claude-opus-5-5' });
+
+    const out = runCli(['review', '--repo', repo, '--model', 'claude/claude-fable-5-2:high'], { home, bin });
+
+    assert.equal(out.ok, false);
+    assert.equal(out.result, 'stub review');
+    assert.deepEqual(out.answeredBy, ['claude-opus-5-5']);
+    assert.equal(
+      out.error,
+      'claude-fable-5-2 was asked for, but claude-opus-5-5 answered; the answer in `result` is not from the model you picked',
+    );
+    assert.equal(out.doNotRerun, true);
+    const meta = JSON.parse(readFileSync(join(out.runDir, 'meta.json'), 'utf8'));
+    assert.deepEqual(meta.answeredBy, ['claude-opus-5-5']);
+  });
+
+  it('flags a wrap-up turn answered by another model', () => {
+    // The wrap-up is a second run, so checking only the first one missed who wrote the answer. The
+    // answer did arrive: it still counts as salvaged and is not repeated as lastAssistantText.
+    const { home, repo, bin } = setup('claudewrapmodel', { calls: 50, resumeModel: 'claude-opus-5-5' });
+
+    const out = runCli(['review', '--repo', repo, '--max-calls', '2'], { home, bin });
+
+    assert.equal(out.ok, false);
+    assert.equal(out.result, 'salvaged answer');
+    assert.deepEqual(out.answeredBy, ['claude-opus-5-5']);
+    assert.equal(out.budget.salvaged, true);
+    assert.equal('lastAssistantText' in out, false);
+  });
+
+  it('accepts the same model under a dated or [1m] id', () => {
+    // One model has several spellings, so comparing the raw ids failed runs the right model answered.
+    for (const model of ['claude-haiku-5-5-20261001', 'claude-haiku-5-5[1m]']) {
+      const { home, repo, bin } = setup('claudesamemodel', { model });
+
+      const out = runCli(['review', '--repo', repo], { home, bin });
+
+      assert.equal(out.ok, true, out.error);
+      assert.equal('answeredBy' in out, false);
+    }
+  });
+
+  it('ignores models used inside a web fetch', () => {
+    // WebFetch reads pages with a small model of its own. The stub's modelUsage names haiku, but
+    // haiku wrote no message, so it did not answer.
+    const { home, repo, bin } = setup('claudefetchmodel', { model: 'claude-sonnet-5-5' });
+
+    const out = runCli(['review', '--repo', repo, '--model', 'claude/claude-sonnet-5-5'], { home, bin });
+
+    assert.equal(out.ok, true, out.error);
+    assert.equal('answeredBy' in out, false);
+  });
 });
