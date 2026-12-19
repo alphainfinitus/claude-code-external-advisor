@@ -42,13 +42,15 @@ blocked by a different layer: the patch tool was refused by the CLI, and a shell
 new file failed at the OS sandbox. No file appeared either time. No single write was seen blocked
 by both layers. Whether codex spawns its own subagents was not measured.
 
-On claude the model gets five tools: Read, Grep, Glob, WebSearch and WebFetch. It reads only the
-workspace (the project, or the PR's copy) and its own run folder; other reads were refused when
-measured (Claude Code 2.1.353, 2026-12-18).
+On claude the model gets three tools: Read, Grep and Glob. A `research` run also gets WebSearch and
+WebFetch. Every run reads only the workspace (the project, or the PR's copy) and its own run folder;
+other reads were refused when measured (Claude Code 2.1.353, 2026-12-18).
 
-**Web access is a risk on code someone else wrote.** The claude advisor can use the web on every
-job, as agy can. Text hidden in that code could trick an advisor with web access into sending
-project content to a website. On claude it still cannot change files or run commands.
+**Web access is a risk on code someone else wrote.** Text hidden in that code could trick an advisor
+with web access into sending project content to a website. On claude only `research` can use the web,
+so the risk is a `research` run that reads the project, and its follow-ups. `research --scratch`
+avoids it there, because the model sees no project. The other providers have their own web reach,
+which this plugin does not limit: agy has the web on every job.
 
 Two further layers back them up:
 
@@ -192,6 +194,9 @@ naming a verb. Don't ask them to choose - that defeats the point of it being sea
 | "review PR 1234", "look at this diff", "is this design sound" | `review` / `consult` | They want judgement on the *code or question*. Your context is deliberately absent - that's the independence they're paying for. |
 | "ask the advisor", "sanity-check my approach", "am I missing something", "what did I get wrong" | `advise` | They want judgement on *what you just did*. Your context is the whole input. |
 | "look this up", "what's the current best way to X", "read these docs and tell me", "compare these libraries" | `research` | They want *facts with sources*, not judgement. |
+
+**If the question needs current docs or the web, use `research`.** On `claude`, a `consult`, `advise`
+or `review` run cannot look anything up.
 
 **One exception: the phrase "ask the advisor".** If this session has a built-in `advisor` tool, that
 phrase means the built-in one, unless the user names this skill. Every other request in the table
@@ -390,8 +395,9 @@ use your own WebSearch: a run costs minutes and real quota, which is not worth p
 from provider to provider, so read its `webNote` for what was actually measured. Treat web lookups
 on a `restricted` provider as unreliable; digesting local files still works either way. Cursor is
 still the only `restricted` provider; its `webNote` records an allow-list on URL fetch, and a
-search tool that was never measured. `agy`, `codex` and `claude` are all `full`. Check the report's
-`tools_used` block afterwards.
+search tool that was never measured. `agy`, `codex` and `claude` are all `full`. On `claude` that
+covers `research` only; its other jobs get no web tools. Check the report's `tools_used` block
+afterwards.
 
 ### Reading a research result
 
@@ -441,6 +447,9 @@ than quietly running the follow-up in the repository.
 
 A follow-up stays on the session's own model. On `claude` the runner asks again for the model and
 effort of the session's last run that worked. `--model` overrides it.
+
+On `claude`, only a follow-up to a `research` run can use the web. If that first run is no longer in
+the run history, the follow-up cannot either: start a fresh `research` run instead.
 
 A resumed `review --pr` runs in the user's own checkout, not in the PR's copy, on every provider. So
 it may read files that are not in the PR, untracked ones included, and may see a different version of
@@ -583,7 +592,7 @@ guard, untracked-only reviews, run-history isolation, both PR base-ref failures,
 all four providers end to end, the research verb's argument rules and scratch cleanup, the
 model-call budget, its salvage turn and its usage, the isolated provider home, and when the
 automatic mode reminder prints.
-138 tests. The suite stubs `gh`, `cursor-agent`, `agy`, `codex` and `claude` on PATH, so it needs
+142 tests. The suite stubs `gh`, `cursor-agent`, `agy`, `codex` and `claude` on PATH, so it needs
 no network and no account with any vendor. Run it after a Cursor, Antigravity, Codex or Claude Code
 upgrade, alongside re-checking what `--mode ask`, `--mode plan`, `-s read-only` and claude's
 `--tools` list actually block.

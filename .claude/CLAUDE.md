@@ -19,7 +19,7 @@ duplicate either here.
 No build, no lint, no dependencies. The runner is stdlib-only Node (ESM, `.mjs`).
 
 ```bash
-node --test run.test.mjs                                         # full suite (~70s, 138 tests)
+node --test run.test.mjs                                         # full suite (~70s, 142 tests)
 node --test --test-name-pattern "write guard" run.test.mjs       # one describe/it by name
 node run.mjs doctor                                              # health check: binary, auth, live model list, resolved paths
 claude plugin validate . --strict                                # manifest check
@@ -106,13 +106,17 @@ records which:
   different layer: the patch tool at the tool router, a shell redirect at the OS sandbox
   (Seatbelt). Measured on codex-cli 0.153.4 on 2026-09-06. No single write was seen blocked by
   both.
-- claude is given only Read, Grep, Glob, WebSearch and WebFetch, so there is no write or shell call
-  to refuse. `review --pr` starts it inside someone else's code, and `claude -p` skips the folder
-  trust question, so a hook planted in that code matters. Measured on Claude Code 2.1.353 on
-  2026-12-18: the hook ran with neither `--safe-mode` nor `--restricted`, and either one stopped
-  it. Both are sent: the first also keeps the user's plugin tools out, the second also confines
-  file reads to the workspace and the run directory. Never use plan mode here: it answered a haiku
-  run with sonnet while the `init` event still said haiku.
+- claude is given only Read, Grep and Glob, plus WebSearch and WebFetch on `research`, so there is no
+  write or shell call to refuse. The web is for `research` only because text hidden in code under
+  review could trick an advisor with web access into sending the project to a website. `buildArgs`
+  leaves the web out unless it gets `web: true`. A resume gets it only when the session has a
+  `research` run in the history, so a pruned one means no web. `review --pr` starts claude
+  inside someone else's code, and `claude -p` skips the folder trust question, so a hook planted in
+  that code matters. Measured on Claude Code 2.1.353 on 2026-12-18: the hook ran with neither
+  `--safe-mode` nor `--restricted`, and either one stopped it. Both are sent: the first also keeps
+  the user's plugin tools out, the second also confines file reads to the workspace and the run
+  directory. Never use plan mode here: it answered a haiku run with sonnet while the `init` event
+  still said haiku.
 
 Codex's resume path is the one mechanic worth knowing: `codex exec resume` accepts no `-s`, so the
 sandbox rides on `-c sandbox_mode="read-only"` there. That is re-sent even though the guard was
@@ -234,7 +238,8 @@ tell when it is running inside a subagent, which is why SKILL.md insists on `--c
   on `cursor` and `agy` does not stop there: it is about prompt retention, not lineage.
 - `webAccess` and `webNote` on a `PROVIDERS` entry are measurements, not policy. `research` runs on
   whatever provider its job names; a `restricted` rating narrows what it can do, never whether it
-  runs. Re-measure after a CLI upgrade.
+  runs. Re-measure after a CLI upgrade. Which claude jobs get web tools is policy, and it is set by
+  `web`, not by these two.
 - The budget unit is the model call, not the tool call: one turn can issue many parallel tool
   calls, and a review's should-fix findings outside the diff were first opened at tool calls 19
   and 44 but model calls 9 and 10. A stop is followed by one wrap-up turn in the same session,

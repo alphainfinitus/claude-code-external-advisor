@@ -2596,8 +2596,23 @@ describe('provider home isolation', () => {
   });
 });
 
+/** The two sets of tool flags a claude run can carry, as `claudeStub` logs them. */
+const FILE_TOOLS = '[--tools][Read,Grep,Glob]';
+const WEB_TOOLS = '[--tools][Read,Grep,Glob,WebSearch,WebFetch][--allowedTools][WebSearch,WebFetch]';
+
+/** The tool flags in one logged argv line, so a test can compare all of them at once. */
+function toolFlags(line) {
+  return (line.match(/\[--(tools|allowedTools)\]\[[^\]]*\]/g) || []).join('');
+}
+
 describe('claude provider', () => {
-  const CLAUDE = { models: { review: 'claude/claude-haiku-5-5:high', consult: 'claude/claude-haiku-5-5' } };
+  const CLAUDE = {
+    models: {
+      review: 'claude/claude-haiku-5-5:high',
+      consult: 'claude/claude-haiku-5-5',
+      research: 'claude/claude-haiku-5-5',
+    },
+  };
 
   function setup(name, stubOpts = {}) {
     const home = tmp('home');
@@ -2634,8 +2649,7 @@ describe('claude provider', () => {
       '[--output-format][stream-json]',
       '[--verbose]',
       '[--include-partial-messages]',
-      '[--tools][Read,Grep,Glob,WebSearch,WebFetch]',
-      '[--allowedTools][WebSearch,WebFetch]',
+      '[--tools][Read,Grep,Glob]',
       '[--model][claude-haiku-5-5]',
       '[--effort][high]',
       `[--add-dir][${out.runDir}]`,
@@ -2644,6 +2658,40 @@ describe('claude provider', () => {
     }
     assert.match(L, /\[--\]\[Read the file [^\]]+packet\.md in full[^\]]*\]$/);
     assert.doesNotMatch(L, /\[plan\]/);
+    // Text hidden in the code under review could talk an advisor with web access into sending the
+    // project to a website, so a review must not carry the web tools.
+    assert.doesNotMatch(L, /--allowedTools|WebSearch|WebFetch/);
+  });
+
+  it('gives research the web tools, and the approval they need', () => {
+    // No web is the default, so a research run that forgot to ask would answer from memory. The
+    // tools also need approval, and nobody is there to give it.
+    const log = join(tmp('argv'), 'argv.log');
+    const { home, repo, bin } = setup('clauderesearch', { argvLog: log });
+
+    const out = runCli(['research', '--repo', repo, '--question', 'q?'], { home, bin });
+
+    assert.equal(out.ok, true, out.error);
+    assert.equal(toolFlags(readFileSync(log, 'utf8')), WEB_TOOLS);
+  });
+
+  it('wraps up a stopped run with the same tools the run had', () => {
+    // The wrap-up builds its own argv. One that lost the web flag would change a research run's
+    // tools part-way, and one that always sent it would hand the web to a stopped review.
+    for (const [args, tools] of [
+      [['research', '--question', 'q?'], WEB_TOOLS],
+      [['review'], FILE_TOOLS],
+    ]) {
+      const log = join(tmp('argv'), 'argv.log');
+      const { home, repo, bin } = setup(`claudewrap${args[0]}`, { argvLog: log, calls: 50 });
+
+      const out = runCli([...args, '--repo', repo, '--max-calls', '2'], { home, bin });
+
+      assert.equal(out.budget.salvaged, true, out.error);
+      const lines = readFileSync(log, 'utf8').trim().split('\n');
+      assert.match(lines[1], /wrap-up\.md/);
+      assert.deepEqual(lines.map(toolFlags), [tools, tools], args[0]);
+    }
   });
 
   it('sends no effort for a bare model id', () => {
@@ -3025,7 +3073,7 @@ describe('claude provider', () => {
 });
 
 describe('claude resume', () => {
-  const CLAUDE = { models: { review: 'claude/claude-haiku-5-5:high' } };
+  const CLAUDE = { models: { review: 'claude/claude-haiku-5-5:high', research: 'claude/claude-haiku-5-5' } };
 
   it('sends the original model and effort again on a resume', () => {
     // A resume named no model, so nothing pinned the effort and the check for another model
@@ -3106,6 +3154,46 @@ describe('claude resume', () => {
     const last = readFileSync(log, 'utf8').trim().split('\n').pop();
     assert.ok(last.includes('[--model][claude-haiku-5-5]'), last);
     assert.ok(last.includes('[--effort][high]'), last);
+  });
+
+  it('gives a follow-up to a review no web tools', () => {
+    // The follow-up reads the same code as the review did, so web tools there would reopen the way
+    // out that the review itself does not have.
+    const home = tmp('home');
+    writeConfig(home, CLAUDE);
+    const repo = reviewRepo('claudenoweb');
+    const log = join(tmp('argv'), 'argv.log');
+    const bin = stubBin({ claude: claudeStub({ argvLog: log }) });
+
+    const first = runCli(['review', '--repo', repo], { home, bin });
+    assert.equal(first.ok, true, first.error);
+
+    const out = runCli(['resume', '--repo', repo, '--session', 'claude-sess-1', '--message', 'why?'], { home, bin });
+
+    assert.equal(out.ok, true, out.error);
+    assert.equal(toolFlags(readFileSync(log, 'utf8').trim().split('\n').pop()), FILE_TOOLS);
+  });
+
+  it('keeps the web tools through several follow-ups to research', () => {
+    // A follow-up is recorded as `resume`, so looking only at the session's newest run took the web
+    // away from the second follow-up.
+    const home = tmp('home');
+    writeConfig(home, CLAUDE);
+    const repo = reviewRepo('claudeweb');
+    const log = join(tmp('argv'), 'argv.log');
+    const bin = stubBin({ claude: claudeStub({ argvLog: log }) });
+    const resume = ['resume', '--repo', repo, '--session', 'claude-sess-1', '--message', 'why?'];
+
+    const first = runCli(['research', '--repo', repo, '--question', 'q?'], { home, bin });
+    assert.equal(first.ok, true, first.error);
+    const second = runCli(resume, { home, bin });
+    assert.equal(second.ok, true, second.error);
+
+    const out = runCli(resume, { home, bin });
+
+    assert.equal(out.ok, true, out.error);
+    const lines = readFileSync(log, 'utf8').trim().split('\n');
+    assert.deepEqual(lines.map(toolFlags), [WEB_TOOLS, WEB_TOOLS, WEB_TOOLS]);
   });
 
   it('still sends no model on a resume for the other providers', () => {

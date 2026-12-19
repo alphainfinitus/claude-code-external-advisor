@@ -192,8 +192,10 @@ function agyPrintTimeout(timeoutSeconds) {
 /**
  * Provider adapters. This table is the only place that knows a CLI's flags or output format.
  * `buildArgs` must produce a read-only invocation, and it returns the FULL argv including the
- * prompt, because the CLIs disagree about where the prompt goes. `readOnlyStrength` says how
- * strong that guard is: "dispatch" means the CLI refuses the tool call or never offers the tool,
+ * prompt, because the CLIs disagree about where the prompt goes. `web` is true when the job needs
+ * the web. Only claude reads it: the other CLIs get the same argv either way.
+ * `readOnlyStrength` says how strong the read-only guard is: "dispatch" means the CLI refuses the
+ * tool call or never offers the tool,
  * "prompt" means the model is only told not to write. `webAccess` says how much of the web that
  * CLI reached when it was last tried: "full" means both web search and URL fetch worked,
  * "restricted" means at least one of them is limited or was never proven, and `webNote` carries the detail with the date. Both are
@@ -633,7 +635,8 @@ const PROVIDERS = {
     // The model is never given a tool that writes or runs a command, so there is no call to refuse.
     readOnlyStrength: 'dispatch',
     webAccess: 'full',
-    webNote: 'WebSearch and WebFetch both worked under these flags, measured on Claude Code 2.1.353 on 2026-12-18.',
+    webNote:
+      'Only `research` runs, and follow-ups to them, get the web tools; `review`, `advise` and `consult` cannot look anything up. WebSearch and WebFetch both worked under these flags, measured on Claude Code 2.1.353 on 2026-12-18.',
     // The user's own CLAUDE_CODE_EFFORT_LEVEL beats --effort (measured on 2.1.353 on 2026-12-18),
     // so it would replace the effort the model id asked for. Node leaves an undefined variable out
     // of the child's environment.
@@ -659,7 +662,10 @@ const PROVIDERS = {
     // Never use plan mode here: it answered a haiku run with sonnet while `init` still said haiku.
     // Workspace is the child process cwd. The `sandbox` config flag is ignored, as on agy and
     // codex: there is no shell tool for it to restrict.
-    buildArgs({ model, addDir, resume, prompt }) {
+    //
+    // Text hidden in the code it reads could talk an advisor that also has the web into sending
+    // project content to a website. So the web tools are off unless the caller asks for them.
+    buildArgs({ model, addDir, resume, prompt, web = false }) {
       const a = [
         '-p',
         '--safe-mode',
@@ -675,11 +681,10 @@ const PROVIDERS = {
         // Assistant events carry partial output counts; the final ones are only in these events.
         '--include-partial-messages',
         '--tools',
-        'Read,Grep,Glob,WebSearch,WebFetch',
-        // The web tools need approval, and nobody is there to give it.
-        '--allowedTools',
-        'WebSearch,WebFetch',
+        web ? 'Read,Grep,Glob,WebSearch,WebFetch' : 'Read,Grep,Glob',
       ];
+      // The web tools need approval, and nobody is there to give it.
+      if (web) a.push('--allowedTools', 'WebSearch,WebFetch');
       // A resume may name no model. Otherwise validateModel already refused a bad one, and
       // reaching fail() here means a caller skipped the pre-flight check.
       if (model) {
@@ -930,6 +935,11 @@ function resolveModel(cfg, job, override) {
  * when no run named one: what meta.json holds then is a placeholder starting with "(".
  * Newest is by `startedAt`, because follow-ups can sit in different repos' folders, and folder
  * names do not sort by time across those and are only exact to the second.
+ *
+ * `web` is true when the session started as `research`, the one job that needs the web. A follow-up
+ * is recorded as `resume`, so every run of the session is checked, not just the newest. If the
+ * research run was pruned, the follow-up gets no web. That is the safe direction: it may fail to
+ * look something up, but it can never give the web to a session that started without it.
  */
 function findRunProvider(session) {
   if (!existsSync(RUNS)) return null;
@@ -958,6 +968,7 @@ function findRunProvider(session) {
     model: named.length ? newest.model : null,
     scratch: Boolean(newest.scratch),
     isolated: Boolean(newest.isolated),
+    web: found.some((m) => m.verb === 'research'),
   };
 }
 
@@ -1768,6 +1779,7 @@ async function invoke({
   extraMeta,
   maxModelCalls,
   isolated: preferIsolated,
+  web,
 }) {
   // Checked before the packet is written or the provider spawns: outside a repo both fingerprints
   // are null, so the run would report `treeChanged: false` having verified nothing.
@@ -1852,6 +1864,7 @@ async function invoke({
     resume,
     timeoutSeconds,
     prompt,
+    web,
   });
   // The soft deadline leaves room for the wrap-up turn inside the same timeoutSeconds.
   const softSeconds = budget ? timeoutSeconds - Math.min(120, timeoutSeconds * 0.25) : null;
@@ -1899,6 +1912,7 @@ async function invoke({
       resume: res.sessionId,
       timeoutSeconds: remaining,
       prompt: `Read the file ${wrapPath} and follow it exactly.`,
+      web,
     });
     salvage = await runAgent(p.bin, wrapArgv, ws, remaining, { env: runEnv, watch: p.watch, maxModelCalls: 1 });
   }
@@ -2527,6 +2541,7 @@ async function main() {
         packetBody: body,
         timeoutSeconds,
         maxModelCalls: modelCallBudget('research'),
+        web: true,
         // Recorded so a later reader of meta.json knows the model never saw the repository.
         // `resume` has no workspace flag, so it cannot reproduce a scratch run.
         extraMeta: scratch ? { scratch: true } : undefined,
@@ -2584,6 +2599,7 @@ async function main() {
       maxModelCalls: modelCallBudget('resume'),
       // The session lives under the home the original run used.
       isolated: origin.isolated,
+      web: origin.web,
       resume: session,
     });
   }
