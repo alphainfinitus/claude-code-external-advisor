@@ -33,9 +33,16 @@ interactively rather than making the user edit JSON:
    Antigravity's hint is a docs page, not a command at all, so the user installs it themselves.
    Claude Code's hint is a single `npm` command. One working provider is enough, so don't push the
    user to install the others.
-3. **Not authenticated** — the entry carries `thenRun`. Every login opens a browser, so they have
+3. **Not signed in** — the entry carries `thenRun`. Every login opens a browser, so they have
    to be the user's to run. Tell them to type `! cursor-agent login`, `! agy`, `! codex login` or
    `! claude auth login` in the session. The `!` prefix runs a shell command there.
+   - On `claude`, a sign-in kept in Claude Code's settings file (`apiKeyHelper`, or a token under
+     `env`) is not supported. The advisor ignores settings files on purpose, so it shows as not
+     signed in. The user can sign in with `claude auth login`, or pick another provider.
+   - **An `error` with no `thenRun` and no `installHint` is not about signing in.** Relay it as given,
+     don't send the user to sign in, and don't offer that provider below. `claude` has two: its
+     sign-in could not be checked, or the account's model ids are not supported, as on Amazon
+     Bedrock.
 4. **Show every `warnings` string verbatim.** Do not paraphrase. `agy` warns when its global
    `toolPermission` setting is `always-proceed`, which means it auto-approves tool calls in
    headless runs, leaving plan mode as the only guard.
@@ -65,8 +72,8 @@ interactively rather than making the user edit JSON:
      let the user choose.
    - If more than one provider is installed and authenticated, ask **which provider first**, then
      the model. If only one is, go straight to the model.
-   - **`claude` alone is enough for all four jobs.** If it is the only one, say once that another
-     company's model gives a more independent review, then move on.
+   - **`claude` alone is enough for all four jobs**, when `doctor` shows no `error` for it. If it is
+     the only one, say once that another company's model gives a more independent review, then move on.
    - **Recommend a non-Claude model for `review`, `consult` and `advise`** when one is available.
      On any provider, `claude-*` models share Claude's blind spots. A Claude pick is still fine if
      the user wants it.
@@ -158,7 +165,8 @@ interactively rather than making the user edit JSON:
    the model is still handed the run directory, whose path sits under the plugin's state
    directory, inside the user's home, so it carries their username as well as the repository's
    name - and on `agy` and `codex` the workspace is only the process working directory, so nothing
-   stops a read outside it. On `claude`, reads outside the workspace and the run directory are refused.
+   stops a read outside it. On `claude`, reads are refused outside the workspace's repository and the
+   session's own run folders.
 7. Write their picks into the config (`doctor` reports its exact path as `configPath`) as
    `"models": {"review": "<provider>/<model>", ...}`, then run
    `EXTERNAL_ADVISOR_HOME="<state dir>" node "<plugin dir>/run.mjs" sync-labels`,

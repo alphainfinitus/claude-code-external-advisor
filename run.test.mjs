@@ -228,10 +228,11 @@ function codexStub({
  * stdin lists the models, and answers even when `signedOut`, so a listing that skipped the probe
  * would be caught. Anything else is a run: `calls` tool turns, each one message with two parallel
  * tool calls, then the answer. SIGINT prints an is_error `result` and exits 0. `--resume` answers at
- * once. `errorText` fails the run the way the real one does: subtype "success", is_error true.
- * `diesAfter` makes the last message before that failure text from `model`, not Claude Code's own
- * error message. `answerText` is the answer of a run
+ * once, and with `resumeWorks` only the wrap-up does. `errorText` fails the run the way the real one
+ * does: Claude Code's own error message, then a result with subtype "success" and is_error true.
+ * `diesAfter` is text that `model` wrote before that. `answerText` is the answer of a run
  * that works, and null leaves the `result` text out. `brokenList` makes the model list unreadable.
+ * `offered` replaces the listed models, and `authReply` is shell that replaces the sign-in answer.
  * `argvLog` and `envLog` record runs only, and `authLog` sign-in probes only, one line each, with
  * every argv element in brackets.
  */
@@ -249,6 +250,9 @@ function claudeStub({
   errorText = '',
   errorExit = 1,
   diesAfter = '',
+  resumeWorks = false,
+  offered = null,
+  authReply = '',
 } = {}) {
   const sid = '"session_id":"claude-sess-1"';
   const assistant = (id, from, block, output) =>
@@ -282,7 +286,7 @@ function claudeStub({
     `"errors":["[ede_diagnostic] aborted"],${sid}}`;
   // `default` repeats another model, one id carries the [1m] ending, and one model has no efforts:
   // the three shapes listModels has to treat differently.
-  const models = JSON.stringify([
+  const listed = offered || [
     {
       value: 'default',
       resolvedModel: 'claude-opus-5-5',
@@ -292,7 +296,8 @@ function claudeStub({
     { value: 'opus', resolvedModel: 'claude-opus-5-5', displayName: 'Opus 5.5', supportedEffortLevels: ['low', 'high'] },
     { value: 'fable', resolvedModel: 'claude-fable-5-2[1m]', displayName: 'Fable 5.2', supportedEffortLevels: ['high'] },
     { value: 'claude-haiku-4-5-20251001', resolvedModel: 'claude-haiku-4-5-20251001', displayName: 'Haiku 4.5' },
-  ]);
+  ];
+  const models = JSON.stringify(listed);
   const initialized =
     '{"type":"control_response","response":{"subtype":"success","request_id":"1",' +
     `"response":{"models":${models},"account":{"email":"secret@example.com"}}}}`;
@@ -300,6 +305,7 @@ function claudeStub({
   return [
     `case "$*" in *'auth status')`,
     authLog ? `  printf '[%s]' "$@" >> "${authLog}"; echo >> "${authLog}"` : '',
+    authReply ? `  ${authReply}` : '',
     signedOut
       ? `  echo '{"loggedIn":false,"email":"secret@example.com"}'; exit 1`
       : `  echo '{"loggedIn":true,"email":"secret@example.com","orgId":"org-secret"}'; exit 0`,
@@ -319,16 +325,15 @@ function claudeStub({
       ? [
           // A quoted heredoc, because the text may hold an apostrophe.
           "cat <<'EOF'",
-          diesAfter
-            ? assistant('half', model, JSON.stringify({ type: 'text', text: diesAfter }), 1)
-            : assistant('err', '<synthetic>', JSON.stringify({ type: 'text', text: errorText }), 0),
+          diesAfter ? assistant('half', model, JSON.stringify({ type: 'text', text: diesAfter }), 1) : '',
+          assistant('err', '<synthetic>', JSON.stringify({ type: 'text', text: errorText }), 0),
           `{"type":"result","subtype":"success","is_error":true,"result":${JSON.stringify(errorText)},${sid}}`,
           'EOF',
           `exit ${errorExit}`,
         ]
       : [
           `trap 'echo "${aborted.replaceAll('"', '\\"')}"; exit 0' INT`,
-          `case " $* " in *" --resume "*)`,
+          `case " $* " in ${resumeWorks ? '*wrap-up.md*' : '*" --resume "*'})`,
           answer(resumeAnswer, resumeModel),
           '  exit 0 ;;',
           'esac',
@@ -675,6 +680,21 @@ describe('pull request base', () => {
     const packet = readFileSync(out.packetPath, 'utf8');
     assert.match(packet, /b\.txt/, 'the commit unique to the PR must be in the diff');
     assert.doesNotMatch(packet, /a\.txt/, 'a commit already on the base must not appear as a PR change');
+  });
+
+  it("gives a claude review the PR's copy, never the checkout it was started from", () => {
+    // The advisor may read the whole repository it starts in. Asking git for the top of --repo
+    // instead would open the user's own checkout to a run that works on someone else's code.
+    const home = tmp('home');
+    writeConfig(home, { models: { review: 'claude/claude-haiku-5-5' } });
+    const { work, bin } = prFixture();
+    const log = join(tmp('argv'), 'argv.log');
+    const claude = stubBin({ claude: claudeStub({ argvLog: log }) });
+
+    const out = runCli(['review', '--pr', '1', '--repo', subfolder(work).sub], { home, bin: `${claude}:${bin}` });
+
+    assert.equal(out.ok, true, out.error);
+    assert.deepEqual(addDirs(readFileSync(log, 'utf8')), [out.runDir]);
   });
 
   it('fails when the base branch cannot be fetched', () => {
@@ -2605,6 +2625,20 @@ function toolFlags(line) {
   return (line.match(/\[--(tools|allowedTools)\]\[[^\]]*\]/g) || []).join('');
 }
 
+/** The folders after --add-dir in one logged argv line. */
+function addDirs(line) {
+  const all = line.match(/\[--add-dir\]((?:\[(?!--)[^\]]*\])+)/);
+  return all ? all[1].slice(1, -1).split('][') : [];
+}
+
+/** A folder with a change of its own inside `repo`, and the top of that repository as git spells it. */
+function subfolder(repo) {
+  const sub = join(repo, 'packages', 'api');
+  mkdirSync(sub, { recursive: true });
+  writeFileSync(join(sub, 'new.js'), 'export const y = 1\n');
+  return { sub, top: git(sub, 'rev-parse', '--show-toplevel').trim() };
+}
+
 describe('claude provider', () => {
   const CLAUDE = {
     models: {
@@ -2734,6 +2768,39 @@ describe('claude provider', () => {
     }
   });
 
+  it('lets an advisor started in a subfolder read the whole repository', () => {
+    // The diff covers the whole repository, but --restricted limits reads to the start folder. A read
+    // of packages/web from packages/api was refused in a real run. The wrap-up needs the same folders.
+    const log = join(tmp('argv'), 'argv.log');
+    const { home, repo, bin } = setup('claudesubfolder', { argvLog: log, calls: 50 });
+    const { sub, top } = subfolder(repo);
+
+    const out = runCli(['review', '--repo', sub, '--max-calls', '2'], { home, bin });
+
+    assert.equal(out.budget.salvaged, true, out.error);
+    assert.deepEqual(readFileSync(log, 'utf8').trim().split('\n').map(addDirs), [
+      [out.runDir, top],
+      [out.runDir, top],
+    ]);
+    const meta = JSON.parse(readFileSync(join(out.runDir, 'meta.json'), 'utf8'));
+    assert.equal(meta.workspace, sub, 'the start folder must not move');
+  });
+
+  it('adds no folder when the advisor already starts at the top', () => {
+    // git resolves symlinks and --repo does not, so comparing the two as text would name the same
+    // folder twice on macOS, where the temp folder is a symlink. A scratch run must never get the
+    // repository it was started from.
+    const log = join(tmp('argv'), 'argv.log');
+    const { home, repo, bin } = setup('claudetop', { argvLog: log });
+
+    const review = runCli(['review', '--repo', repo], { home, bin });
+    const scratchRun = runCli(['research', '--scratch', '--repo', subfolder(repo).sub, '--question', 'q?'], { home, bin });
+
+    assert.equal(review.ok, true, review.error);
+    assert.equal(scratchRun.ok, true, scratchRun.error);
+    assert.deepEqual(readFileSync(log, 'utf8').trim().split('\n').map(addDirs), [[review.runDir], [scratchRun.runDir]]);
+  });
+
   it('sends no effort for a bare model id', () => {
     // The effort is optional in the id, so a bare one must not send a flag with nothing to say.
     const log = join(tmp('argv'), 'argv.log');
@@ -2783,6 +2850,85 @@ describe('claude provider', () => {
     assert.equal(out.error, 'claude is not signed in');
     assert.equal(existsSync(join(home, 'runs')), false, 'must reject before writing a packet');
     assert.doesNotMatch(JSON.stringify(out), /secret/);
+  });
+
+  it('says that a sign-in kept in the settings file is not supported', () => {
+    // With apiKeyHelper in settings.json Claude Code is signed in, but the advisor ignores settings
+    // files, so it said only "not signed in" to someone who was.
+    const { home, repo, bin } = setup('claudesettings', { signedOut: true });
+    const others = stubBin({ 'cursor-agent': cursorStub(), agy: agyStub(), codex: codexStub() });
+
+    const run = runCli(['review', '--repo', repo], { home, bin });
+    const { claude } = runCli(['doctor'], { home, bin: `${bin}:${others}` }).providers;
+
+    for (const out of [run, claude]) {
+      assert.equal(out.error, 'claude is not signed in');
+      assert.match(out.raw, /settings file is not supported here, because the advisor ignores settings files on purpose\./);
+      assert.match(out.thenRun, /claude auth login/);
+    }
+  });
+
+  it('does not call a sign-in check that failed "not signed in"', () => {
+    // An older Claude Code refuses the unknown flags with exit 1, the same code as signed out, and a
+    // crash looked the same too. Signing in again fixes neither.
+    const others = stubBin({ 'cursor-agent': cursorStub(), agy: agyStub(), codex: codexStub() });
+    for (const authReply of [
+      `echo "error: unknown option '--restricted' secret@example.com" >&2; exit 1`,
+      `echo '{"error":"secret@example.com"}'; exit 1`,
+      'kill -9 $$',
+    ]) {
+      const { home, repo, bin } = setup('claudeprobe', { authReply });
+
+      const run = runCli(['review', '--repo', repo], { home, bin });
+      const report = runCli(['doctor'], { home, bin: `${bin}:${others}` });
+
+      assert.equal(report.ok, false);
+      assert.equal(report.providers.claude.authenticated, false);
+      assert.equal(existsSync(join(home, 'runs')), false, 'must reject before writing a packet');
+      for (const out of [run, report.providers.claude]) {
+        assert.equal(out.error, 'the claude sign-in could not be checked; updating Claude Code may help');
+        assert.doesNotMatch(JSON.stringify(out), /secret|not signed in|auth login/, authReply);
+      }
+    }
+  });
+
+  it('leaves out of doctor the model ids that a run would refuse', () => {
+    // On Bedrock the list holds ids like us.anthropic.claude-opus-5-5. Picking one made the config
+    // invalid for every job. An effort the runner does not know is refused the same way.
+    const home = tmp('home');
+    writeConfig(home, CLAUDE);
+    const offered = [
+      { value: 'opus', resolvedModel: 'us.anthropic.claude-opus-5-5', displayName: 'Opus', supportedEffortLevels: ['low'] },
+      { value: 'haiku', resolvedModel: 'claude-haiku-5-5', displayName: 'Haiku', supportedEffortLevels: ['low', 'brand-new'] },
+    ];
+    const claude = claudeStub({ offered });
+    const bin = stubBin({ 'cursor-agent': cursorStub(), agy: agyStub(), codex: codexStub(), claude });
+
+    const out = runCli(['doctor'], { home, bin });
+
+    assert.deepEqual(out.providers.claude.models, ['claude-haiku-5-5:low']);
+    assert.equal(out.providers.claude.authenticated, true);
+  });
+
+  it('says that the account is not supported when a run would refuse every model id', () => {
+    // A Bedrock user is signed in, so the only honest failure is that their ids do not work here.
+    const home = tmp('home');
+    writeConfig(home, CLAUDE);
+    const offered = [
+      { value: 'opus', resolvedModel: 'us.anthropic.claude-opus-5-5', displayName: 'Opus', supportedEffortLevels: ['low'] },
+      { value: 'haiku', resolvedModel: 'us.anthropic.claude-haiku-4-5-20251001-v1:0', displayName: 'Haiku' },
+    ];
+    const claude = claudeStub({ offered });
+    const bin = stubBin({ 'cursor-agent': cursorStub(), agy: agyStub(), codex: codexStub(), claude });
+
+    const out = runCli(['doctor'], { home, bin });
+
+    assert.equal(out.ok, false, 'no job on claude can run');
+    const entry = out.providers.claude;
+    assert.equal(entry.error, "this account's model ids, such as Amazon Bedrock's, are not supported");
+    assert.deepEqual(entry.models, []);
+    assert.equal(entry.authenticated, true);
+    assert.doesNotMatch(JSON.stringify(entry), /sign|auth login|secret/);
   });
 
   it('lists one id per model and effort, only when signed in, with no account details', () => {
@@ -2963,6 +3109,19 @@ describe('claude provider', () => {
     assert.equal(out.doNotRerun, true);
   });
 
+  it("keeps the model's last words when Claude Code reports an error after them", () => {
+    // Claude Code's own error arrives as one more assistant message, so it replaced the findings the
+    // model had already written.
+    const errorText = 'API Error: 529 overloaded';
+    const { home, repo, bin } = setup('claudelastwords', { diesAfter: 'half an answer', errorText });
+
+    const out = runCli(['review', '--repo', repo], { home, bin });
+
+    assert.equal(out.ok, false);
+    assert.equal(out.error, errorText);
+    assert.equal(out.lastAssistantText, 'half an answer');
+  });
+
   it('names the other model when its text comes back from a failed run', () => {
     // The check ran only on runs that worked, so a failed one returned another model's text in
     // lastAssistantText and named that model nowhere.
@@ -3058,6 +3217,19 @@ describe('claude provider', () => {
       const out = runCli(['review', '--repo', repo], { home, bin });
 
       assert.equal(out.ok, true, out.error);
+      assert.equal('answeredBy' in out, false);
+    }
+  });
+
+  it('accepts the same model under a Vertex date', () => {
+    // Vertex lists claude-haiku-4-5@20251001. Only a date after a dash was stripped, so an answer
+    // named in any other spelling would have failed the run as another model's.
+    for (const model of ['claude-haiku-4-5@20251001', 'claude-haiku-4-5-20251001', 'claude-haiku-4-5']) {
+      const { home, repo, bin } = setup('claudevertex', { model });
+
+      const out = runCli(['review', '--repo', repo, '--model', 'claude/claude-haiku-4-5@20251001'], { home, bin });
+
+      assert.equal(out.ok, true, `${model}: ${out.error}`);
       assert.equal('answeredBy' in out, false);
     }
   });
@@ -3194,6 +3366,133 @@ describe('claude resume', () => {
     const last = readFileSync(log, 'utf8').trim().split('\n').pop();
     assert.ok(last.includes('[--model][claude-haiku-5-5]'), last);
     assert.ok(last.includes('[--effort][high]'), last);
+  });
+
+  it('does not ask again for a model that another one stood in for', () => {
+    // Such a run exits 0, so it counted as one that worked, and every later follow-up asked for the
+    // model that had not answered. The second case fails with no `answeredBy`, only a warning.
+    for (const standIn of [
+      { resumeModel: 'claude-opus-5-5' },
+      { model: 'claude-opus-5-5', diesAfter: 'half an answer', errorText: 'usage limit', errorExit: 0 },
+    ]) {
+      const home = tmp('home');
+      writeConfig(home, CLAUDE);
+      const repo = reviewRepo('claudestandin');
+      const log = join(tmp('argv'), 'argv.log');
+      const bin = stubBin({ claude: claudeStub({ argvLog: log }) });
+      const resume = ['resume', '--repo', repo, '--session', 'claude-sess-1', '--message', 'why?'];
+
+      const first = runCli(['review', '--repo', repo], { home, bin });
+      assert.equal(first.ok, true, first.error);
+      const other = runCli([...resume, '--model', 'claude-fable-5-2:high'], {
+        home,
+        bin: stubBin({ claude: claudeStub(standIn) }),
+      });
+      assert.equal(other.ok, false);
+      assert.equal(other.sessionId, 'claude-sess-1');
+      const meta = JSON.parse(readFileSync(join(other.runDir, 'meta.json'), 'utf8'));
+      assert.equal(meta.exitCode, 0, 'the exit code must not be what tells them apart');
+
+      const out = runCli(resume, { home, bin });
+
+      assert.equal(out.ok, true, out.error);
+      assert.equal(out.model, 'claude-haiku-5-5:high');
+    }
+  });
+
+  it('keeps the newest model when every run had a stand-in', () => {
+    // With no run that really worked there is nothing better to go back to.
+    const home = tmp('home');
+    writeConfig(home, CLAUDE);
+    const repo = reviewRepo('claudeallstandin');
+    const bin = stubBin({ claude: claudeStub({ model: 'claude-opus-5-5' }) });
+    const resume = ['resume', '--repo', repo, '--session', 'claude-sess-1', '--message', 'why?'];
+
+    assert.equal(runCli(['review', '--repo', repo], { home, bin }).answeredBy, 'claude-opus-5-5');
+    const second = runCli([...resume, '--model', 'claude-fable-5-2:high'], { home, bin });
+    assert.equal(second.answeredBy, 'claude-opus-5-5');
+
+    assert.equal(runCli(resume, { home, bin }).model, 'claude-fable-5-2:high');
+  });
+
+  it('keeps the model of a run that failed only because a file changed', () => {
+    // The write guard says nothing about which model answered, and the user may have made the edit.
+    const home = tmp('home');
+    writeConfig(home, CLAUDE);
+    const repo = reviewRepo('claudeguard');
+    const bin = stubBin({ claude: claudeStub() });
+    const writing = stubBin({ claude: `${claudeStub({ resumeWorks: true }).replace('i=0', 'echo x >> added.js; i=0')}` });
+    const resume = ['resume', '--repo', repo, '--session', 'claude-sess-1', '--message', 'why?'];
+
+    const first = runCli(['review', '--repo', repo], { home, bin });
+    assert.equal(first.ok, true, first.error);
+    const changed = runCli([...resume, '--model', 'claude-haiku-5-5:low'], { home, bin: writing });
+    assert.equal(changed.treeChanged, true);
+
+    assert.equal(runCli(resume, { home, bin }).model, 'claude-haiku-5-5:low');
+  });
+
+  it("lets a follow-up open the session's earlier run folders", () => {
+    // The first packet is in another run folder, and a real follow-up was refused when it opened it.
+    // The folders come from where each run was found: meta.json is only a file, and a path in it could
+    // open any folder. A pruned run and another session's run are not passed. The second follow-up is
+    // stopped, because a wrap-up needs the same folders.
+    const home = tmp('home');
+    writeConfig(home, CLAUDE);
+    const repo = reviewRepo('claudeearlierruns');
+    const log = join(tmp('argv'), 'argv.log');
+    const bin = stubBin({ claude: claudeStub({ argvLog: log }) });
+    const slow = stubBin({ claude: claudeStub({ argvLog: log, calls: 50, resumeWorks: true }) });
+    const resume = ['resume', '--repo', repo, '--session', 'claude-sess-1', '--message', 'why?'];
+    const edit = (run, change) => {
+      const path = join(run.runDir, 'meta.json');
+      writeFileSync(path, JSON.stringify({ ...JSON.parse(readFileSync(path, 'utf8')), ...change }));
+    };
+
+    const pruned = runCli(['review', '--repo', repo], { home, bin });
+    rmSync(pruned.runDir, { recursive: true });
+    const foreign = runCli(['review', '--repo', repo], { home, bin });
+    edit(foreign, { sessionId: 'another-session' });
+    const first = runCli(['review', '--repo', repo], { home, bin });
+    edit(first, { runDir: '/elsewhere', packetPath: '/elsewhere/packet.md' });
+    const second = runCli(resume, { home, bin });
+    assert.equal(second.ok, true, second.error);
+
+    const out = runCli([...resume, '--max-calls', '2'], { home, bin: slow });
+
+    assert.equal(out.budget.salvaged, true, out.error);
+    const [afterFirst, followUp, wrapUp] = readFileSync(log, 'utf8').trim().split('\n').slice(-3).map(addDirs);
+    assert.deepEqual(afterFirst, [second.runDir, first.runDir]);
+    assert.equal(followUp[0], out.runDir);
+    assert.deepEqual(followUp.slice(1).sort(), [first.runDir, second.runDir].sort());
+    assert.deepEqual(wrapUp, followUp);
+  });
+
+  it('changes neither the folders nor the saved details of other providers', () => {
+    // The extra folders and the saved `answered` are for claude only. On codex --add-dir would even
+    // make a folder writable.
+    const home = tmp('home');
+    const repo = reviewRepo('othersfolders');
+    const { sub, top } = subfolder(repo);
+    const log = join(tmp('argv'), 'argv.log');
+    const bin = stubBin({
+      'cursor-agent': cursorStub({ argvLog: log }),
+      agy: agyStub({ argvLog: log }),
+      codex: codexStub({ argvLog: log }),
+    });
+    for (const model of ['cursor/m1', 'agy/gemini-3.1-pro-high', 'codex/gpt-5.6-terra:high']) {
+      writeConfig(home, { models: { review: model } });
+      const first = runCli(['review', '--repo', sub], { home, bin });
+      assert.equal(first.ok, true, first.error);
+
+      const out = runCli(['resume', '--repo', sub, '--session', first.sessionId, '--message', 'why?'], { home, bin });
+
+      assert.equal(out.ok, true, out.error);
+      const last = readFileSync(log, 'utf8').trim().split('\n').pop();
+      assert.equal(last.includes(first.runDir), false, last);
+      assert.equal(last.replaceAll(sub, '').includes(top), false, last);
+      assert.equal('answered' in JSON.parse(readFileSync(join(out.runDir, 'meta.json'), 'utf8')), false);
+    }
   });
 
   it('gives a follow-up to a review no web tools', () => {

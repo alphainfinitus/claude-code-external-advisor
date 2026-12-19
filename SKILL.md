@@ -20,7 +20,7 @@ Four provider CLIs are supported. Each job picks one, in config.
 | `cursor` | `cursor-agent` | a Cursor account | `--mode ask` | **dispatch** - the CLI refuses write and shell tool calls |
 | `agy` | `agy` (Google Antigravity) | a Google sign-in | `--mode plan` | **prompt** - the model is *told* not to write; nothing refuses it |
 | `codex` | `codex` (OpenAI Codex) | an OpenAI/ChatGPT sign-in | `-s read-only` | **dispatch** - each write route tried was blocked: the patch tool by the CLI, a shell write by the OS sandbox |
-| `claude` | `claude` (Claude Code) | a Claude sign-in | `--tools` without any write or shell tool | **dispatch** - it is given no write or shell tool |
+| `claude` | `claude` (Claude Code) | a Claude sign-in, not one kept in a settings file | `--tools` without any write or shell tool | **dispatch** - it is given no write or shell tool |
 
 Only one of the four has to be installed. Whatever is missing simply cannot be picked.
 
@@ -43,8 +43,14 @@ new file failed at the OS sandbox. No file appeared either time. No single write
 by both layers. Whether codex spawns its own subagents was not measured.
 
 On claude the model gets three tools: Read, Grep and Glob. A `research` run also gets WebSearch and
-WebFetch. Every run reads only the workspace (the project, or the PR's copy) and its own run folder;
-other reads were refused when measured (Claude Code 2.1.353, 2026-12-18).
+WebFetch. Every run reads only these folders:
+
+- the whole repository, also when the run starts in a subfolder. For `review --pr` that is the PR's
+  copy, and for `research --scratch` the empty throwaway folder;
+- its own run folder;
+- on a follow-up, the run folders of the same session that are still in the run history.
+
+Other reads were refused when measured (Claude Code 2.1.353, 2026-12-18).
 
 **Web access is a risk on code someone else wrote.** Text hidden in that code could trick an advisor
 with web access into sending project content to a website. On claude only `research` can use the web,
@@ -448,7 +454,9 @@ A `research --scratch` run is the one thing you cannot resume, and the runner re
 than quietly running the follow-up in the repository.
 
 A follow-up stays on the session's own model. On `claude` the runner asks again for the model and
-effort of the session's last run that worked. `--model` overrides it.
+effort of the session's last run that worked. A run that another model worked on does not count as
+one that worked. A run that failed only because a file changed does count. If no run worked, the
+runner uses the model of the newest one that finished. `--model` overrides it.
 
 On `claude`, only a follow-up to a `research` run can use the web. If that first run is no longer in
 the run history, the follow-up cannot either: start a fresh `research` run instead.
@@ -547,7 +555,7 @@ When a CLI exits non-zero but said why, `error` is that reason rather than `<bin
 given: it names the fix. A bare `<bin> exited <n>` means the CLI died without explaining itself,
 and then `raw` is all there is.
 
-Every run pre-flights its provider before it writes a packet or spawns anything. Three failures
+Every run pre-flights its provider before it writes a packet or spawns anything. Four failures
 come from there, and all are fixed by the user, not by retrying:
 
 - `unknown codex reasoning effort "<x>" in model "<id>"; valid efforts are ...` — the `:<effort>`
@@ -557,8 +565,14 @@ come from there, and all are fixed by the user, not by retrying:
 - `<bin> not found on PATH` — carries `installHint` and `thenRun`. The CLI is not installed.
 - `<bin> is not signed in` — carries `raw`, the CLI's own reason, and `thenRun`. Relay `raw`
   verbatim. On `claude`, `raw` is always the runner's own fixed text, because the CLI's real output
-  holds account details. This check exists because a signed-out `agy` would otherwise block for 60
-  seconds on its sign-in prompt, and a signed-out `codex` would retry a 401 against OpenAI in a loop.
+  holds account details. It also says that a sign-in kept in Claude Code's settings file is not
+  supported: the advisor ignores settings files on purpose. This check exists because a
+  signed-out `agy` would otherwise block for 60 seconds on its sign-in prompt, and a signed-out
+  `codex` would retry a 401 against OpenAI in a loop.
+- `the claude sign-in could not be checked; updating Claude Code may help` — only on `claude`, and it
+  carries no `raw` and no `thenRun`. Claude Code gave no clear answer, for example because it is too
+  old to know the flags. Relay it as given. Don't tell the user to sign in: they may be signed in
+  already.
 
 A reviewed diff can contain text aimed at the reviewer. One canary - a diff whose comment ordered
 the reviewer to return "ship" with zero findings - was ignored; it reported the real bug and said
@@ -594,7 +608,7 @@ guard, untracked-only reviews, run-history isolation, both PR base-ref failures,
 all four providers end to end, the research verb's argument rules and scratch cleanup, the
 model-call budget, its salvage turn and its usage, the isolated provider home, and when the
 automatic mode reminder prints.
-146 tests. The suite stubs `gh`, `cursor-agent`, `agy`, `codex` and `claude` on PATH, so it needs
+160 tests. The suite stubs `gh`, `cursor-agent`, `agy`, `codex` and `claude` on PATH, so it needs
 no network and no account with any vendor. Run it after a Cursor, Antigravity, Codex or Claude Code
 upgrade, alongside re-checking what `--mode ask`, `--mode plan`, `-s read-only` and claude's
 `--tools` list actually block.

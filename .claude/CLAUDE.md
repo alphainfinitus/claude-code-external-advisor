@@ -19,7 +19,7 @@ duplicate either here.
 No build, no lint, no dependencies. The runner is stdlib-only Node (ESM, `.mjs`).
 
 ```bash
-node --test run.test.mjs                                         # full suite (~70s, 146 tests)
+node --test run.test.mjs                                         # full suite (~70s, 160 tests)
 node --test --test-name-pattern "write guard" run.test.mjs       # one describe/it by name
 node run.mjs doctor                                              # health check: binary, auth, live model list, resolved paths
 claude plugin validate . --strict                                # manifest check
@@ -114,9 +114,12 @@ records which:
   inside someone else's code, and `claude -p` skips the folder trust question, so a hook planted in
   that code matters. Measured on Claude Code 2.1.353 on 2026-12-18: the hook ran with neither
   `--safe-mode` nor `--restricted`, and either one stopped it. Both are sent: the first also keeps
-  the user's plugin tools out, the second also confines file reads to the workspace and the run
-  directory. Never use plan mode here: it answered a haiku run with sonnet while the `init` event
-  still said haiku.
+  the user's plugin tools out, the second also confines file reads to the workspace and the folders
+  given with `--add-dir`. Those are the run directory, the top of the repository when the run starts
+  below it, and on a resume the session's earlier run folders. The top is asked of the workspace,
+  never of `repo`, so a PR review never reaches the user's checkout. The run folders come from where
+  each run was found, never from a path in `meta.json`. Never use plan mode here:
+  it answered a haiku run with sonnet while the `init` event still said haiku.
 
 Codex's resume path is the one mechanic worth knowing: `codex exec resume` accepts no `-s`, so the
 sandbox rides on `-c sandbox_mode="read-only"` there. That is re-sent even though the guard was
@@ -189,8 +192,13 @@ Ten are optional:
   `invoke()` prefers it; a provider without one is probed with `listModels`. claude's `listModels`
   must ask `auth` first, because a signed-out `claude` still exits 0 and lists five models. Its
   `auth` sends `--safe-mode --restricted` too, as an extra layer: on `review --pr` it starts inside
-  someone else's code. Its sign-in output and its model-list reply hold account details (email,
-  organization), so neither is ever passed on as `raw`.
+  someone else's code. Those flags also hide a sign-in kept in the user's settings file. That is not
+  supported, and there is no second probe without them. It says signed out only when the output is
+  JSON with `loggedIn: false`, because an unknown flag exits 1 too. `auth` and `listModels` may
+  return an `error` for a failure that signing in would not fix: it replaces the "not signed in"
+  text and the sign-in hint, in a run and in `doctor`. claude's `listModels` uses it when
+  `validateModel` would refuse every id, as on Amazon Bedrock. Its sign-in output and its
+  model-list reply hold account details (email, organization), so neither is ever passed on as `raw`.
 - `otherModels(requested, answered)` — `{asked, others}`: which of the models that wrote messages
   are not the one asked for. claude has it, because Claude Code can answer with another model
   without failing. Any other model fails the run, and the envelope's `answeredBy` names the one
@@ -199,8 +207,10 @@ Ten are optional:
   seen passes, with a warning that the model could not be confirmed. It compares `message.model`,
   never `modelUsage`: a web fetch uses haiku inside, which shows up only there.
 - `resendModelOnResume` — a flag, not a function. A resume that names no model asks again for the
-  model and effort of the session's newest run that exited 0. claude has it: whether it keeps the
-  effort on its own was not measured, and `otherModels` is only checked on a run that asked for a
+  model and effort of the session's newest run that worked. Exit 0 does not prove that, because a run
+  another model worked on exits 0 too. So `invoke()` saves `answered` in `meta.json` for a provider
+  with this flag, and `false` there means the run did not work. claude has the flag: whether it keeps
+  the effort on its own was not measured, and `otherModels` is only checked on a run that asked for a
   model.
 - `verifySession(requested, returned)`
 - `warnings(run)`
@@ -223,10 +233,11 @@ tell when it is running inside a subagent, which is why SKILL.md insists on `--c
 ## Constraints to preserve
 
 - Recommended models for `review`, `consult` and `advise` are non-Claude on purpose. `claude` is
-  still allowed for every job, and is enough for a user with no other CLI. `advise` offers Fable
-  next to the recommended pick, because a stronger Claude is the second reason to ask. When the pick
-  is on `claude`, `advise` recommends the newest Fable, because most people already work in Opus and
-  an Opus advisor would be the same model checking itself. The other three jobs recommend the newest
+  still allowed for every job, and is enough for a user with no other CLI, unless their sign-in is
+  kept in a settings file or their account is on Amazon Bedrock. `advise` offers Fable next to the
+  recommended pick, because a stronger Claude is the second reason to ask. When the pick is on
+  `claude`, `advise` recommends the newest Fable, because most people already work in Opus and an
+  Opus advisor would be the same model checking itself. The other three jobs recommend the newest
   Opus there, because Fable may cost extra. agy's catalogue includes `claude-sonnet-4-6` and
   `claude-opus-4-6-thinking`, so the lineage rule (recommend non-`claude-*` for `review` and
   `consult`) applies there too. codex's catalogue carried no `claude-*` model when it was checked on

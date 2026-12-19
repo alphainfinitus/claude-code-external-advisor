@@ -1,7 +1,7 @@
 # external-advisor
 
 A Claude Code plugin that gets a second opinion from another AI model, such as GPT, Gemini, Grok or Composer, or from a stronger Claude.
-It works with Claude Code alone. The [Cursor](https://cursor.com/docs/cli/overview), [Antigravity](https://antigravity.google/docs/cli) and [Codex](https://github.com/openai/codex) CLIs are optional.
+For most people Claude Code alone is enough (see [Install](#install)). The [Cursor](https://cursor.com/docs/cli/overview), [Antigravity](https://antigravity.google/docs/cli) and [Codex](https://github.com/openai/codex) CLIs are optional.
 
 **Why:** there are two reasons to ask.
 
@@ -29,7 +29,9 @@ Each mode can use its own provider and model.
 
 You need:
 
-- [Claude Code](https://claude.com/claude-code), signed in. It can be the advisor too, so it is enough on its own.
+- [Claude Code](https://claude.com/claude-code), signed in. It can be the advisor too, so most people need nothing else. Two setups can't use Claude as the advisor, and need one of the CLIs below:
+  - your sign-in is kept in Claude Code's settings file (`apiKeyHelper`, or a token under `env`). The advisor ignores settings files on purpose.
+  - your account's model ids don't start with `claude-`, as on Amazon Bedrock.
 - Node, any recent version
 - Optional, for models from other companies, any of these:
   - [Cursor CLI](https://cursor.com/docs/cli/overview), with a Cursor subscription
@@ -93,7 +95,7 @@ Say `turn on automatic mode for the external advisor` to start it, and `turn off
 
 - The advisor runs read-only, using its own CLI's guard. That is not a security boundary.
 - Some advisors can use the web. Text hidden in code someone else wrote could trick one into sending project content to a website. A Claude advisor can use the web only for `research`, so there the risk is a `research` run that reads your project, and its follow-ups. Adding `--scratch` avoids it, because the advisor then sees no project. Other providers have their own web access, which this plugin does not limit.
-- A Claude advisor can't change files or run commands, and it reads only your project (or the PR's copy) and its own run folder.
+- A Claude advisor can't change files or run commands, and it reads only your repository (or the PR's copy) and its own run folders. It reads the whole repository even if you start in a subfolder.
 - The plugin checks your repo before and after each run. If any file changed, the run fails, even if you made the change.
 - Runs usually take 2 to 10 minutes.
 - Usage bills your own account. Claude runs count against your Claude plan, and on some plans Fable bills usage credits without asking first.

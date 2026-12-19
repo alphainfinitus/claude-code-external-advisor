@@ -24,6 +24,7 @@ import {
   mkdirSync,
   readdirSync,
   readFileSync,
+  realpathSync,
   rmSync,
   statSync,
   symlinkSync,
@@ -193,7 +194,9 @@ function agyPrintTimeout(timeoutSeconds) {
  * Provider adapters. This table is the only place that knows a CLI's flags or output format.
  * `buildArgs` must produce a read-only invocation, and it returns the FULL argv including the
  * prompt, because the CLIs disagree about where the prompt goes. `web` is true when the job needs
- * the web. Only claude reads it: the other CLIs get the same argv either way.
+ * the web. `alsoRead` lists more folders the model may need to read: the top of the repository when
+ * the run starts below it, and on a resume the session's earlier run folders. Only claude reads
+ * these two: the other CLIs get the same argv either way.
  * `readOnlyStrength` says how strong the read-only guard is: "dispatch" means the CLI refuses the
  * tool call or never offers the tool, "prompt" means the model is only told not to write.
  * `webAccess` says how much of the web that CLI reached when it was last tried: "full" means both
@@ -208,7 +211,9 @@ function agyPrintTimeout(timeoutSeconds) {
  * Five hooks are optional. `validateModel(model)` returns a user-facing error string, or null,
  * for a model id this CLI cannot run; it is checked before any run directory exists.
  * `auth(run)` returns {ok, raw} for CLIs that can answer "signed in?" more cheaply than
- * listModels; a provider without one uses listModels as its probe.
+ * listModels; a provider without one uses listModels as its probe. Either may add `error` to a
+ * failure that signing in would not fix. It then replaces "<bin> is not signed in" and the sign-in
+ * hint. listModels adds `signedIn: true` when it knows the user is signed in all the same.
  * `otherModels(requested, answered)` takes the model asked for and the ids `watch` saw writing
  * messages, and returns {asked, others}: the requested id without its effort, and the answered ids
  * that are a different model.
@@ -651,22 +656,25 @@ const PROVIDERS = {
     // `otherModels` is also only checked on a run that asked for a model.
     resendModelOnResume: true,
     // Claude Code can answer with another model without failing, as when Fable falls back to Opus.
-    // A [1m] ending or a date only spells the same model another way.
+    // A [1m] ending or a date only spells the same model another way. Vertex lists its ids with the
+    // date after an @, like claude-haiku-4-5@20251001. Which name it then puts in `message.model`
+    // was not measured, so both spellings of the date are stripped.
     otherModels(requested, answered) {
-      const base = (id) => id.replace(/\[1m\]$/, '').replace(/-\d{8}$/, '');
+      const base = (id) => id.replace(/\[1m\]$/, '').replace(/[-@]\d{8}$/, '');
       const asked = splitClaudeEffort(requested).id;
       return { asked, others: answered.filter((id) => base(id) !== base(asked)) };
     },
     // Measured on 2.1.353 on 2026-12-18. Either of --safe-mode and --restricted stops a hook
     // planted in the workspace, and with neither it ran. Both are sent: the first also keeps the
-    // user's plugin tools out, the second also confines file reads to the workspace and addDir.
+    // user's plugin tools out, the second also confines file reads to the workspace and the folders
+    // given with --add-dir. Those are the run directory and `alsoRead`.
     // Never use plan mode here: it answered a haiku run with sonnet while `init` still said haiku.
     // Workspace is the child process cwd. The `sandbox` config flag is ignored, as on agy and
     // codex: there is no shell tool for it to restrict.
     //
     // Text hidden in the code it reads could talk an advisor that also has the web into sending
     // project content to a website. So the web tools are off unless the caller asks for them.
-    buildArgs({ model, addDir, resume, prompt, web = false }) {
+    buildArgs({ model, addDir, alsoRead = [], resume, prompt, web = false }) {
       const a = [
         '-p',
         '--safe-mode',
@@ -694,7 +702,7 @@ const PROVIDERS = {
         a.push('--model', id);
         if (effort) a.push('--effort', effort);
       }
-      if (addDir) a.push('--add-dir', addDir);
+      if (addDir) a.push('--add-dir', addDir, ...alsoRead);
       if (resume) a.push('--resume', resume);
       // After `--`, because --tools and --add-dir take several values and would swallow the prompt.
       // Claude Code's Read returns a long file in parts: 1,258 of 1,773 lines of a real advise packet
@@ -714,9 +722,26 @@ const PROVIDERS = {
     // code, so it gets the two flags that ignore project settings. They are an extra layer, not a
     // fix for a known exploit: planted credential helpers and hooks did not run without them
     // either, and the exit codes are the same with them (measured on 2.1.353 on 2026-12-19).
+    // The flags also hide a sign-in kept in the user's settings file (`apiKeyHelper`, or a token
+    // under `env`). Runs have the same flags, so such a sign-in would not work there either.
+    // Exit 1 alone does not mean signed out: a Claude Code that does not know these flags exits 1
+    // too. Only its own `loggedIn: false` does.
     async auth(run) {
       const res = await run(['--safe-mode', '--restricted', 'auth', 'status']);
-      return { ok: res.code === 0, raw: 'not signed in' };
+      if (res.code === 0) return { ok: true };
+      let status = null;
+      try {
+        status = JSON.parse(res.stdout);
+      } catch {
+        // Not JSON, so it did not say. `status` stays null, which is the failure below.
+      }
+      if (!status || status.loggedIn !== false) {
+        return { ok: false, error: 'the claude sign-in could not be checked; updating Claude Code may help' };
+      }
+      return {
+        ok: false,
+        raw: "not signed in. A sign-in kept in Claude Code's settings file is not supported here, because the advisor ignores settings files on purpose.",
+      };
     },
     // The `initialize` control request lists the models without a model call. Sign-in is asked
     // first because a signed-out CLI still exits 0 here and lists five models (measured on 2.1.353
@@ -724,7 +749,7 @@ const PROVIDERS = {
     // failure.
     async listModels(run) {
       const signedIn = await this.auth(run);
-      if (!signedIn.ok) return { ok: false, models: [], raw: signedIn.raw };
+      if (!signedIn.ok) return { ...signedIn, models: [] };
       const res = await run(
         [
           '-p',
@@ -752,8 +777,11 @@ const PROVIDERS = {
         return { ok: false, models: [], raw: 'could not read the model list' };
       }
       // Keyed by id, because short names repeat a full id. `default` only repeats another entry,
-      // under a label that names no model.
+      // under a label that names no model. An id that validateModel would refuse is left out, because
+      // picking it would make the config invalid for every job. Amazon Bedrock's ids are like that:
+      // us.anthropic.claude-opus-5-5 (measured on 2.1.353 on 2026-12-19).
       const models = new Map();
+      let refused = false;
       for (const m of offered) {
         if (!m || !m.resolvedModel || m.value === 'default') continue;
         const id = m.resolvedModel.replace(/\[1m\]$/, '');
@@ -761,7 +789,14 @@ const PROVIDERS = {
         const efforts = m.supportedEffortLevels || [];
         // One id per model x effort, and a bare id only for a model with no efforts, as on codex.
         const rows = efforts.length ? efforts.map((e) => [`${id}:${e}`, `${label} (${e})`]) : [[id, label]];
-        for (const [key, name] of rows) if (!models.has(key)) models.set(key, name);
+        for (const [key, name] of rows) {
+          if (splitClaudeEffort(key).error) refused = true;
+          else if (!models.has(key)) models.set(key, name);
+        }
+      }
+      if (refused && !models.size) {
+        const error = "this account's model ids, such as Amazon Bedrock's, are not supported";
+        return { ok: false, models: [], signedIn: true, error };
       }
       const list = [...models];
       return { ok: true, models: list, raw: list.map(([id, label]) => `${id}\t${label}`).join('\n') };
@@ -771,10 +806,12 @@ const PROVIDERS = {
     // parallel tool calls share the id. Each of those events repeats a usage whose output count is
     // partial, so usage comes from `message_delta` alone, which has the final counts once per
     // message. `model` is the model that really wrote the message: `init` was seen naming another.
-    // "<synthetic>" marks Claude Code's own error messages. `keep` drops tool results, which hold
-    // whole files, and the partial events.
+    // "<synthetic>" marks Claude Code's own error messages. They give no text either: it would
+    // replace the last words the model wrote, and the same error is in the `result` line. `keep`
+    // drops tool results, which hold whole files, and the partial events.
     watch(o) {
       const message = o.type === 'assistant' && o.message && typeof o.message === 'object' ? o.message : null;
+      const byModel = message && message.model !== '<synthetic>';
       const blocks = message && Array.isArray(message.content) ? message.content : [];
       // Only turns that call tools count toward the budget, as on cursor.
       const toolCall = blocks.some((b) => b && b.type === 'tool_use');
@@ -784,8 +821,8 @@ const PROVIDERS = {
         toolCall,
         modelCallId: toolCall ? message.id || null : null,
         usage: (delta && delta.usage) || null,
-        text: message ? blocks.map((b) => (b && b.type === 'text' && b.text) || '').join('') : null,
-        model: message && message.model !== '<synthetic>' ? message.model || null : null,
+        text: byModel ? blocks.map((b) => (b && b.type === 'text' && b.text) || '').join('') : null,
+        model: byModel ? message.model || null : null,
         keep: o.type === 'assistant' || o.type === 'result' || (o.type === 'system' && o.subtype === 'init'),
       };
     },
@@ -939,10 +976,12 @@ function resolveModel(cfg, job, override) {
  * valid on the CLI that created it, so resume must not guess. The run's `scratch` flag comes back
  * with it, because a scratch run is the one kind resume cannot reproduce.
  *
- * A session has one run per follow-up. The newest run that named a model and exited 0 wins, then
- * the newest that named one, then the newest of all. Exit 0 comes first because a model id the CLI
- * rejected is recorded too, and would be asked for again on every later follow-up. `model` is null
- * when no run named one: what meta.json holds then is a placeholder starting with "(".
+ * A session has one run per follow-up. The newest run that named a model and worked wins, then the
+ * newest that named one and exited 0, then the newest that named one, then the newest of all. A run
+ * that worked comes first because a model id the CLI rejected is recorded too, and would be asked
+ * for again on every later follow-up. So would a model that another one stood in for, and such a run
+ * exits 0: only `answered: false` in its meta.json tells it apart. `model` is null when no run named
+ * one: what meta.json holds then is a placeholder starting with "(".
  * Newest is by `startedAt`, because follow-ups can sit in different repos' folders, and folder
  * names do not sort by time across those and are only exact to the second.
  *
@@ -950,10 +989,14 @@ function resolveModel(cfg, job, override) {
  * is recorded as `resume`, so every run of the session is checked, not just the newest. If the
  * research run was pruned, the follow-up gets no web. That is the safe direction: it may fail to
  * look something up, but it can never give the web to a session that started without it.
+ *
+ * `runDirs` holds the folders of the session's runs that are still there. Each is built from where
+ * the run was found, never from a path inside meta.json, because the advisor may read them all.
  */
 function findRunProvider(session) {
   if (!existsSync(RUNS)) return null;
   const found = [];
+  const runDirs = [];
   for (const bucket of readdirSync(RUNS)) {
     let runs;
     try {
@@ -964,13 +1007,16 @@ function findRunProvider(session) {
     for (const run of runs) {
       try {
         const m = JSON.parse(readFileSync(join(RUNS, bucket, run, 'meta.json'), 'utf8'));
-        if (m.sessionId === session && Object.hasOwn(PROVIDERS, m.provider)) found.push(m);
+        if (m.sessionId !== session || !Object.hasOwn(PROVIDERS, m.provider)) continue;
+        found.push(m);
+        runDirs.push(join(RUNS, bucket, run));
       } catch {}
     }
   }
   const named = found.filter((m) => typeof m.model === 'string' && m.model && !m.model.startsWith('('));
-  const worked = named.filter((m) => m.exitCode === 0);
-  const pool = [worked, named, found].find((runs) => runs.length);
+  const exitedOk = named.filter((m) => m.exitCode === 0);
+  const worked = exitedOk.filter((m) => m.answered !== false);
+  const pool = [worked, exitedOk, named, found].find((runs) => runs.length);
   if (!pool) return null;
   const newest = pool.reduce((a, b) => (b.startedAt > a.startedAt ? b : a));
   return {
@@ -979,6 +1025,7 @@ function findRunProvider(session) {
     scratch: Boolean(newest.scratch),
     isolated: Boolean(newest.isolated),
     web: found.some((m) => m.verb === 'research'),
+    runDirs,
   };
 }
 
@@ -1790,6 +1837,7 @@ async function invoke({
   maxModelCalls,
   isolated: preferIsolated,
   web,
+  earlierRunDirs = [],
 }) {
   // Checked before the packet is written or the provider spawns: outside a repo both fingerprints
   // are null, so the run would report `treeChanged: false` having verified nothing.
@@ -1849,6 +1897,8 @@ async function invoke({
     }
   }
   if (!probe.ok) {
+    // A probe with an `error` of its own failed for a reason that signing in would not fix.
+    if (probe.error) fail(probe.error);
     fail(`${p.bin} is not signed in`, { raw: String(probe.raw || '').slice(0, 1000), thenRun: p.loginHint });
   }
 
@@ -1864,12 +1914,19 @@ async function invoke({
   const guardBefore = treeFingerprint(repo);
   const wsGuardBefore = ws === repo ? null : treeFingerprint(ws);
 
+  // Asked of the workspace, never of `repo`: for a PR review that is the PR's copy, and the user's
+  // own checkout must stay out of reach. Compared as real paths, because git resolves symlinks.
+  const top = git(ws, ['rev-parse', '--show-toplevel']).trim();
+  const belowTop = top && realpathSync(top) !== realpathSync(ws);
+  const alsoRead = [...(belowTop ? [top] : []), ...earlierRunDirs];
+
   // Nothing but the packet path goes on the command line; the provider decides where it sits.
   const prompt = `Read the file ${packetPath} in full and follow its instructions exactly.`;
   const argv = p.buildArgs({
     model,
     workspace: ws,
     addDir: runDir,
+    alsoRead,
     sandbox: cfg.sandbox,
     resume,
     timeoutSeconds,
@@ -1918,6 +1975,7 @@ async function invoke({
       model,
       workspace: ws,
       addDir: runDir,
+      alsoRead,
       sandbox: cfg.sandbox,
       resume: res.sessionId,
       timeoutSeconds: remaining,
@@ -2054,6 +2112,9 @@ async function invoke({
     isolated: home.isolated,
     budget: budgetReport,
     ...(envelope.answeredBy ? { answeredBy: envelope.answeredBy } : {}),
+    // For findRunProvider, which picks the model of the next follow-up. The write guard is left out
+    // on purpose: a changed file says nothing about which model answered.
+    ...(p.resendModelOnResume ? { answered: envelope.ok } : {}),
     startedAt,
     ...(extraMeta || {}),
   };
@@ -2129,7 +2190,7 @@ function configuredProviders(cfg) {
 /**
  * Health check for every registered provider, not only the configured ones, so setup can offer
  * whatever is installed. `ok` is true when the config parses cleanly and every provider named in
- * models is installed and authenticated.
+ * models is installed, authenticated, and has no `error`.
  */
 async function doctorReport(cfg, repo) {
   const errors = configErrors(cfg);
@@ -2179,6 +2240,10 @@ async function doctorReport(cfg, repo) {
           );
         }
       }
+    } else if (list.error) {
+      // Signing in would not fix this one, so it carries no sign-in hint.
+      entry.authenticated = Boolean(list.signedIn);
+      entry.error = list.error;
     } else {
       entry.error = `${p.bin} is not signed in`;
       entry.installHint = p.installHint;
@@ -2191,7 +2256,9 @@ async function doctorReport(cfg, repo) {
   }
   const ok =
     errors.length === 0 &&
-    configuredProviders(cfg).every((n) => Object.hasOwn(providers, n) && providers[n].authenticated);
+    configuredProviders(cfg).every(
+      (n) => Object.hasOwn(providers, n) && providers[n].authenticated && !providers[n].error,
+    );
   return {
     ok,
     stateRoot: ROOT,
@@ -2304,7 +2371,7 @@ async function main() {
       }
       const p = PROVIDERS[name];
       const list = await p.listModels(providerRunner(p, repo));
-      process.stdout.write(`${String(list.raw || '').trim()}\n`);
+      process.stdout.write(`${String(list.error || list.raw || '').trim()}\n`);
       if (!list.ok) bad = true;
     }
     process.exitCode = bad ? 1 : 0;
@@ -2610,6 +2677,7 @@ async function main() {
       // The session lives under the home the original run used.
       isolated: origin.isolated,
       web: origin.web,
+      earlierRunDirs: origin.runDirs,
       resume: session,
     });
   }
