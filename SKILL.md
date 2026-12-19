@@ -442,6 +442,10 @@ than quietly running the follow-up in the repository.
 A follow-up stays on the session's own model. On `claude` the runner asks again for the model and
 effort of the session's last run that worked. `--model` overrides it.
 
+A resumed `review --pr` runs in the user's own checkout, not in the PR's copy, on every provider. So
+it may read files that are not in the PR, untracked ones included, and may see a different version of
+the code.
+
 On `agy`, `codex` and `claude`, if the reply carries a different conversation id than the one you
 asked for, the run fails instead of answering from a fresh conversation. Cursor has no such check.
 An id `codex` does not recognise fails outright rather than quietly starting a new thread.
@@ -507,6 +511,9 @@ user should know which is which. That holds when the advisor is a Claude model t
 **Did you start the run by yourself, in automatic mode?** Then for any failure, timeouts included,
 tell the user once and carry on with the task. Don't start setup and don't wait for an answer. Don't
 rerun it in any form: the list under timeouts below applies to you too.
+
+If `treeChanged` is true, do more than that: the advisor may have written files. Name the changed
+folder from `changedRoots`, ask the user to check `git status` there, and don't use the answer.
 
 `ok: false` always carries `error`. When the failure came from the CLI itself it also carries
 `raw`, the CLI's actual output - show that verbatim when it's there. Setup-style failures (no
