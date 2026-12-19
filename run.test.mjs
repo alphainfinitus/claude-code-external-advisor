@@ -72,6 +72,14 @@ function stubBin(stubs) {
   return bin;
 }
 
+/**
+ * The pause between a stub's turns, for a stub that traps SIGINT. macOS's /bin/sh is bash 3.2, which
+ * drops a SIGINT that lands just as a foreground command finishes: the trap never runs, and the stub
+ * plays on to its natural answer. The `wait` builtin has no such gap. For the same reason, the loop
+ * around it should run builtins only.
+ */
+const PAUSE = 'sleep 0.05 & wait $!';
+
 /** DEFAULT_CONFIG carries no models, so every run needs one written into the state directory. */
 function writeConfig(home, config) {
   writeFileSync(join(home, 'config.json'), `${JSON.stringify(config, null, 2)}\n`);
@@ -312,8 +320,8 @@ function claudeStub({
           'i=0',
           `while [ $i -lt ${calls} ]; do`,
           '  i=$((i+1))',
-          ...turn.map((l) => `  echo '${l}' | sed "s/%s/$i/g"`),
-          '  sleep 0.05',
+          ...turn.map((l) => `  echo '${l.replaceAll('%s', "'$i'")}'`),
+          `  ${PAUSE}`,
           'done',
           answer('stub review', model),
         ]),
@@ -1991,7 +1999,7 @@ function cursorStreamStub({ calls = 50, resumeAnswer = 'salvaged answer', resume
     `  i=$((i+1))`,
     `  echo "{\\"type\\":\\"tool_call\\",\\"subtype\\":\\"started\\",\\"call_id\\":\\"0_tool_m$i\\",\\"model_call_id\\":\\"m$i\\",\\"session_id\\":\\"sess-1\\",\\"tool_call\\":{\\"readToolCall\\":{\\"args\\":{\\"path\\":\\"x\\"}}}}"`,
     `  echo "{\\"type\\":\\"usage\\",\\"subtype\\":\\"model_call\\",\\"model_call_id\\":\\"m$i\\",\\"usage\\":{\\"inputTokens\\":10,\\"outputTokens\\":1},\\"session_id\\":\\"sess-1\\"}"`,
-    `  sleep 0.05`,
+    `  ${PAUSE}`,
     `done`,
     `echo '{"type":"usage","subtype":"model_call","model_call_id":"final","usage":{"inputTokens":10,"outputTokens":5},"session_id":"sess-1"}'`,
     `echo '${result('natural answer')}'`,
@@ -2051,7 +2059,7 @@ function agyStreamStub({ calls = 50, resumeAnswer = 'salvaged answer', homeLog =
     `    printf '${step('"step_index":%d,"state":"DONE","step_type":"tool","tool_name":"view_file","tool_info":{"output":"whole file"}')}\\n' $n`,
     `  done`,
     `  n=$((n+1))`,
-    `  sleep 0.05`,
+    `  ${PAUSE}`,
     `done`,
     `printf '${step('"step_index":%d,"state":"ACTIVE","step_type":"agent_response","text_delta":"natural "')}\\n' $n`,
     `printf '${step(`"step_index":%d,"state":"DONE","step_type":"agent_response","text_delta":"answer",${usage(10)}`)}\\n' $n`,
@@ -2190,7 +2198,7 @@ describe('model-call budget', () => {
     const slowExit = [
       `case "$1" in models) printf 'gemini-3.1-pro-high\\tGemini\\n'; exit 0 ;; esac`,
       `trap 'sleep 1; echo "{\\"event\\":\\"result\\",\\"result\\":{\\"status\\":\\"ERROR\\",\\"response\\":\\"\\",\\"error\\":\\"interrupted\\"}}"; exit 1' INT`,
-      `while :; do sleep 0.1; done`,
+      `while :; do ${PAUSE}; done`,
     ].join('\n');
     const bin = stubBin({ agy: slowExit });
 
@@ -2415,7 +2423,7 @@ describe('agy model-call budget', () => {
       `n=0; while [ $n -lt 100 ]; do`,
       `  n=$((n+1)); printf '${st('agy-new', '"step_index":%d,"state":"DONE","step_type":"agent_response"')}\\n' $n`,
       `  n=$((n+1)); printf '${st('agy-new', '"step_index":%d,"state":"ACTIVE","step_type":"tool","tool_name":"view_file"')}\\n' $n`,
-      `  sleep 0.05`,
+      `  ${PAUSE}`,
       `done`,
     ].join('\n');
     const bin = stubBin({ agy: stub });
