@@ -87,7 +87,7 @@ research what changed in the Antigravity CLI this month
 
 **Automatic mode** is off by default. With it on, Claude asks the advisor by itself at key moments of longer tasks.
 Each run takes minutes, uses quota, and sends a short version of your chat to your chosen provider without asking each time.
-Say `turn on automatic mode for the external advisor` to start it, and `turn off automatic mode` to stop it.
+Say `turn on automatic mode for the external advisor` to start it, and `turn off automatic mode for the external advisor` to stop it.
 
 ## Limits
 

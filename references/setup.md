@@ -162,16 +162,28 @@ interactively rather than making the user edit JSON:
    `SKILL.md`, the old skill is still installed there. A same-named skill under `~/.claude/skills/`
    stops this plugin's skill from loading, so recommend removing it. Inside a repository that is a
    change to tracked files, so tell the user rather than deleting it.
-8. **Ask about automatic mode.** Skip this step if automatic mode is already on:
-   `claude plugin list` then shows `external-advisor-auto` as enabled. Otherwise ask through the
-   question UI: "Should Claude ask the advisor by itself at key moments?"
-   - **No is the first option and the default.** Never recommend Yes.
+8. **Ask about automatic mode**, in two cases only:
+   - this is a first setup, meaning `configExists` was false in the `doctor` output you started from;
+   - the user asked to turn automatic mode on.
+
+   In any other case, such as a model change, skip this step. The user may have said No before. If
+   `claude plugin list` already shows `external-advisor-auto` as enabled, say it is on and don't ask.
+
+   **Say these first**, the ones that apply:
+   - What is sent includes tool output that passed through the chat. Step 6 is the full version.
+   - If `advise` is set to Fable: on some plans it bills usage credits, and these runs do not ask
+     first. Anthropic keeps Fable prompts for 30 days.
+   - If this session has a built-in `advisor` tool: automatic mode leaves the work to that one until
+     it is off.
+
+   **Then ask** through the question UI: "Should Claude ask the advisor by itself at key moments?"
    - The question text says what Yes means. On longer tasks, Claude runs `advise` by itself. Each run
      takes minutes, uses quota, and sends the short version of the chat to the provider picked for
      `advise`, without asking each time.
+   - **No is the first option and the default.** Never recommend Yes.
+
+   **Then act on the answer:**
    - **Yes:** run `claude plugin install external-advisor-auto@alphainfinitus`. It works from the next
      session. It is a separate small plugin that only prints a reminder when a session starts, so
      Claude can still forget to ask.
    - **No:** install nothing.
-   - If this session has a built-in `advisor` tool, say that automatic mode leaves the work to that
-     one until it is off.

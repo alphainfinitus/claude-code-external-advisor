@@ -71,14 +71,15 @@ project instructions.
 hook that prints `auto/reminder.md`, which tells Claude to run `advise` by itself at key moments.
 
 - It is separate because nobody should get a hook they did not ask for. A hook in the main plugin
-  would reach every user. So never add a root `hooks/` folder or a `hooks` key to the main
-  `plugin.json`; a test checks both. Measured on 2026-12-18: with only the main plugin installed no
-  hook fired, and with both it did.
+  would reach every user. So never add a root `hooks/` folder, or a `hooks` key to the main
+  `plugin.json` or its marketplace entry; a test checks all three. Measured on 2026-12-18:
+  with only the main plugin installed no hook fired, and with both it did.
 - `auto/` is also copied along with the main plugin, because that one's source is `./`. After
   changing this layout, repeat the check above: only an install of `external-advisor-auto` may make
   the hook fire.
-- Setup step 8 installs it, only after a Yes. The reminder says what the user agreed to, so keep it,
-  step 8 and the two `description` fields saying the same thing.
+- Setup step 8 installs it, only after a Yes. It asks at first setup or on request, never on a model
+  change, so a user who said No is not asked again. The reminder says what the user agreed to, so
+  keep it, step 8 and the two `description` fields saying the same thing.
 - The hook prints nothing when `CLAUDE_CODE_SESSION_ATTENDED` is `0`, which is what hooks see under
   `claude -p`. That variable is undocumented (measured on 2.1.353), so when it is missing the hook
   prints. It also prints nothing when `EXTERNAL_ADVISOR_RUN` is set, which `invoke()` does for every

@@ -62,15 +62,17 @@ Re-check what each read-only mode blocks after a CLI upgrade.
 
 Read `references/setup.md`, next to this file, and follow its eight steps in order. Do that
 whenever the user asks to set the advisor up or change a model, whenever a run fails with an
-`error` ending in `run setup`, whenever `doctor` returns a non-empty `configErrors`, and whenever
-you are about to write `config.json` at all — by hand or through `sync-labels`. When a failed run
-sent you here, skip step 7's test review, and rerun the user's original request after step 8. It
-covers the health check, installing and signing in, carrying picks over from the old skill install,
-choosing a provider and model per job, what `advise` sends to the vendor, and the question about
-automatic mode. The rules for reading `doctor` output are there too: `configErrors` first, every warning relayed
-verbatim, and an unreadable `toolPermission` treated as unknown rather than safe. Do not improvise
-setup from memory, and do not skip a step because it looks like a formality — the question order
-and the verbatim warnings are the point.
+`error` ending in `run setup` (except a run you started by yourself in automatic mode), whenever
+`doctor` returns a non-empty `configErrors`, and whenever you are about to write `config.json` at
+all — by hand or through `sync-labels`. Step 8, the question about automatic mode, is only for a
+first setup or when the user asks for that mode.
+When a failed run sent you here, skip step 7's test review, and rerun the user's original request
+once setup is done. The file covers the health check, installing and signing in, carrying picks over
+from the old skill install, choosing a provider and model per job, what `advise` sends to the
+vendor, and automatic mode. The rules for reading `doctor` output are there too: `configErrors`
+first, every warning relayed verbatim, and an unreadable `toolPermission` treated as unknown rather
+than safe. Do not improvise setup from memory, and do not skip a step because it looks like a
+formality — the question order and the verbatim warnings are the point.
 
 Never guess at model IDs — they rot fast, and `doctor` is the live list per provider.
 
@@ -111,13 +113,17 @@ Off unless the user turned it on. When it is on, a reminder at the start of each
 run `advise` by yourself at key moments. It comes from a second plugin, `external-advisor-auto`.
 Installing that plugin turns automatic mode on, and uninstalling it turns it off.
 
-- **To turn it on**, only when the user asks: follow step 8 of `references/setup.md`. It says what to
-  tell the user before they agree. If `doctor` shows no working config yet, do the whole setup.
+- **To turn it on**, when the user asks: follow step 8 of `references/setup.md`. It says what to tell
+  the user before they agree. If `doctor` shows no working config yet, do the whole setup.
 - **To turn it off**, when the user asks: run
   `claude plugin uninstall external-advisor-auto@alphainfinitus`. New sessions no longer get the
   reminder. In this one, stop asking by yourself.
-- **If a run you started by yourself fails, don't start setup**, even when `error` ends in
-  `run setup`. Tell the user once and carry on with the task.
+- **The user's Yes covers two notices** for the `advise` model in the config: what `advise` sends, and
+  the two Fable points. Don't stop to repeat them before a run you start by yourself. If the user
+  changes that model later, setup says what applies to the new one.
+- **Wait for the run, and don't change files while it is going.** A changed file fails the run, and
+  it looks as if the advisor did it.
+- **If such a run fails**, the first rule under "When something fails" applies.
 
 ## Where the runner lives
 
@@ -491,19 +497,23 @@ user should know which is which. That holds when the advisor is a Claude model t
 
 ## When something fails
 
+**Did you start the run by yourself, in automatic mode?** Then for any failure, timeouts included,
+tell the user once and carry on with the task. Don't start setup and don't wait for an answer. Don't
+rerun it in any form: the list under timeouts below applies to you too.
+
 `ok: false` always carries `error`. When the failure came from the CLI itself it also carries
 `raw`, the CLI's actual output - show that verbatim when it's there. Setup-style failures (no
 binary, missing packet file, bad config) carry only `error`, plus hints such as `installHint` and
 `thenRun`. The failure modes are
 plain-text and self-explanatory (invalid API key, unknown model, timeout), and paraphrasing
 them loses the fix. Don't retry a failed run unchanged. An `error` ending in `run setup` means the
-config is missing or out of date: go through setup (see above), then rerun the original request.
-The exception is a run you started by yourself in automatic mode: tell the user and carry on.
+config is missing or out of date. For any run that the rule at the top of this section does not
+cover, go through setup, then rerun the original request.
 
-**After a timeout, report it and stop.** Do not re-run the same packet, split it into several
-smaller runs, raise `--timeout`, or switch to another model on your own initiative. A timed-out
-run has already spent quota without answering, and each of those moves spends it again, often
-several times over. Tell the user what happened, quote `error`, and let them choose. The same goes
+**After a timeout on any other run, report it and stop.** Do not re-run the same packet, split it
+into several smaller runs, raise `--timeout`, or switch to another model on your own initiative.
+A timed-out run has already spent quota without answering, and each of those moves spends it again,
+often several times over. Tell the user what happened, quote `error`, and let them choose. The same goes
 for running several advisor runs at once: do it only when the user asked for more than one.
 
 When a CLI exits non-zero but said why, `error` is that reason rather than `<bin> exited <n>`, and

@@ -3061,5 +3061,9 @@ describe('automatic mode', () => {
     assert.equal(existsSync(join(PLUGIN_DIR, 'hooks')), false);
     const manifest = JSON.parse(readFileSync(join(PLUGIN_DIR, '.claude-plugin', 'plugin.json'), 'utf8'));
     assert.equal('hooks' in manifest, false);
+    const market = JSON.parse(readFileSync(join(PLUGIN_DIR, '.claude-plugin', 'marketplace.json'), 'utf8'));
+    const entry = market.plugins.find((p) => p.name === 'external-advisor');
+    assert.ok(entry);
+    assert.equal('hooks' in entry, false);
   });
 });
