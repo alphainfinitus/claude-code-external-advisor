@@ -1,0 +1,14 @@
+{
+  "hooks": {
+    "SessionStart": [
+      {
+        "hooks": [
+          {
+            "type": "command",
+            "command": "[ \"$CLAUDE_CODE_SESSION_ATTENDED\" = \"0\" ] || [ -n \"$EXTERNAL_ADVISOR_RUN\" ] || cat \"${CLAUDE_PLUGIN_ROOT}/reminder.md\""
+          }
+        ]
+      }
+    ]
+  }
+}

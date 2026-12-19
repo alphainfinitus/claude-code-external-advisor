@@ -19,10 +19,11 @@ duplicate either here.
 No build, no lint, no dependencies. The runner is stdlib-only Node (ESM, `.mjs`).
 
 ```bash
-node --test run.test.mjs                                         # full suite (~70s, 125 tests)
+node --test run.test.mjs                                         # full suite (~70s, 130 tests)
 node --test --test-name-pattern "write guard" run.test.mjs       # one describe/it by name
 node run.mjs doctor                                              # health check: binary, auth, live model list, resolved paths
 claude plugin validate . --strict                                # manifest check
+claude plugin validate ./auto --strict                           # same, for the automatic mode plugin
 ```
 
 The tests stub `gh`, `cursor-agent`, `agy`, `codex` and `claude` as shell scripts on PATH and point
@@ -48,7 +49,7 @@ Four artifacts must stay in sync when behaviour changes:
   advise and consult is swapped, because "you are a different model" is false there. The exact
   text is in `CLAUDE_PROMPT_SWAPS`, so rewording that sentence means updating it too; until then
   `claude` runs of that verb fail.
-- `references/*.md` hold procedure too long to keep resident. `setup.md` is the seven-step
+- `references/*.md` hold procedure too long to keep resident. `setup.md` is the eight-step
   first-run and model-change flow, moved out because it runs once but was loading on every run.
   Nothing in the code reads these: unlike `prompts/`, they arrive only if the model follows the
   pointer in SKILL.md, so anything that must hold on every run stays in SKILL.md itself. That is
@@ -65,6 +66,24 @@ with `claude plugin validate . --strict`. This file lives in `.claude/` rather t
 because the validator warns about a `CLAUDE.md` at the plugin root (it isn't loaded as plugin
 context), and `--strict` fails on that warning. Claude Code still loads `.claude/CLAUDE.md` as
 project instructions.
+
+**Automatic mode is a separate plugin, in `auto/`.** `external-advisor-auto` is one `SessionStart`
+hook that prints `auto/reminder.md`, which tells Claude to run `advise` by itself at key moments.
+
+- It is separate because nobody should get a hook they did not ask for. A hook in the main plugin
+  would reach every user. So never add a root `hooks/` folder or a `hooks` key to the main
+  `plugin.json`; a test checks both. Measured on 2026-12-18: with only the main plugin installed no
+  hook fired, and with both it did.
+- `auto/` is also copied along with the main plugin, because that one's source is `./`. After
+  changing this layout, repeat the check above: only an install of `external-advisor-auto` may make
+  the hook fire.
+- Setup step 8 installs it, only after a Yes. The reminder says what the user agreed to, so keep it,
+  step 8 and the two `description` fields saying the same thing.
+- The hook prints nothing when `CLAUDE_CODE_SESSION_ATTENDED` is `0`, which is what hooks see under
+  `claude -p`. That variable is undocumented (measured on 2.1.353), so when it is missing the hook
+  prints. It also prints nothing when `EXTERNAL_ADVISOR_RUN` is set, which `invoke()` does for every
+  provider it starts.
+- The reminder names the `advise` and `resume` verbs, so renaming one means editing it too.
 
 **`invoke()` is the shared core.** Every model-facing verb goes through it: write `packet.md` into
 a fresh run directory, fingerprint the tree, spawn the provider with a one-line prompt pointing at

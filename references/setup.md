@@ -162,3 +162,16 @@ interactively rather than making the user edit JSON:
    `SKILL.md`, the old skill is still installed there. A same-named skill under `~/.claude/skills/`
    stops this plugin's skill from loading, so recommend removing it. Inside a repository that is a
    change to tracked files, so tell the user rather than deleting it.
+8. **Ask about automatic mode.** Skip this step if automatic mode is already on:
+   `claude plugin list` then shows `external-advisor-auto` as enabled. Otherwise ask through the
+   question UI: "Should Claude ask the advisor by itself at key moments?"
+   - **No is the first option and the default.** Never recommend Yes.
+   - The question text says what Yes means. On longer tasks, Claude runs `advise` by itself. Each run
+     takes minutes, uses quota, and sends the short version of the chat to the provider picked for
+     `advise`, without asking each time.
+   - **Yes:** run `claude plugin install external-advisor-auto@alphainfinitus`. It works from the next
+     session. It is a separate small plugin that only prints a reminder when a session starts, so
+     Claude can still forget to ask.
+   - **No:** install nothing.
+   - If this session has a built-in `advisor` tool, say that automatic mode leaves the work to that
+     one until it is off.

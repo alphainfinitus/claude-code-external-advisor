@@ -63,3 +63,6 @@ jobs:
       # runs as a marketplace check, which still reaches plugin.json through the entry. The repo's
       # CLAUDE.md sits in .claude/, because a plugin-root CLAUDE.md warns and fails --strict.
       - run: claude plugin validate . --strict
+
+      # The automatic mode plugin has its own manifest and hook file.
+      - run: claude plugin validate ./auto --strict

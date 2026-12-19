@@ -60,14 +60,14 @@ Re-check what each read-only mode blocks after a CLI upgrade.
 
 ## setup — first run, and changing models
 
-Read `references/setup.md`, next to this file, and follow its seven steps in order. Do that
+Read `references/setup.md`, next to this file, and follow its eight steps in order. Do that
 whenever the user asks to set the advisor up or change a model, whenever a run fails with an
 `error` ending in `run setup`, whenever `doctor` returns a non-empty `configErrors`, and whenever
 you are about to write `config.json` at all — by hand or through `sync-labels`. When a failed run
-sent you here, rerun the user's original request once setup is done, in place of step 7's test
-review. It covers the health check, installing and signing in, carrying picks over from the old
-skill install, choosing a provider and model per job, and what `advise` sends to the vendor. The
-rules for reading `doctor` output are there too: `configErrors` first, every warning relayed
+sent you here, skip step 7's test review, and rerun the user's original request after step 8. It
+covers the health check, installing and signing in, carrying picks over from the old skill install,
+choosing a provider and model per job, what `advise` sends to the vendor, and the question about
+automatic mode. The rules for reading `doctor` output are there too: `configErrors` first, every warning relayed
 verbatim, and an unreadable `toolPermission` treated as unknown rather than safe. Do not improvise
 setup from memory, and do not skip a step because it looks like a formality — the question order
 and the verbatim warnings are the point.
@@ -104,6 +104,20 @@ On `claude` the shape is the same: `claude/claude-fable-5-2:high`. The efforts a
 `high`, `xhigh` and `max`. With no effort, Claude Code uses its own default. Only full ids starting
 with `claude-` work. A short name like `fable` is refused, because it can move to a newer model on
 its own.
+
+## Automatic mode
+
+Off unless the user turned it on. When it is on, a reminder at the start of each session tells you to
+run `advise` by yourself at key moments. It comes from a second plugin, `external-advisor-auto`.
+Installing that plugin turns automatic mode on, and uninstalling it turns it off.
+
+- **To turn it on**, only when the user asks: follow step 8 of `references/setup.md`. It says what to
+  tell the user before they agree. If `doctor` shows no working config yet, do the whole setup.
+- **To turn it off**, when the user asks: run
+  `claude plugin uninstall external-advisor-auto@alphainfinitus`. New sessions no longer get the
+  reminder. In this one, stop asking by yourself.
+- **If a run you started by yourself fails, don't start setup**, even when `error` ends in
+  `run setup`. Tell the user once and carry on with the task.
 
 ## Where the runner lives
 
@@ -484,6 +498,7 @@ binary, missing packet file, bad config) carry only `error`, plus hints such as 
 plain-text and self-explanatory (invalid API key, unknown model, timeout), and paraphrasing
 them loses the fix. Don't retry a failed run unchanged. An `error` ending in `run setup` means the
 config is missing or out of date: go through setup (see above), then rerun the original request.
+The exception is a run you started by yourself in automatic mode: tell the user and carry on.
 
 **After a timeout, report it and stop.** Do not re-run the same packet, split it into several
 smaller runs, raise `--timeout`, or switch to another model on your own initiative. A timed-out
@@ -542,8 +557,9 @@ be edited further without its status line moving. Git-ignored files are out of s
 `node --test run.test.mjs` covers the runner's safeguards: the non-git rejection, the write
 guard, untracked-only reviews, run-history isolation, both PR base-ref failures, config resolution,
 all four providers end to end, the research verb's argument rules and scratch cleanup, the
-model-call budget, its salvage turn and its usage, and the isolated provider home.
-125 tests. The suite stubs `gh`, `cursor-agent`, `agy`, `codex` and `claude` on PATH, so it needs
+model-call budget, its salvage turn and its usage, the isolated provider home, and when the
+automatic mode reminder prints.
+130 tests. The suite stubs `gh`, `cursor-agent`, `agy`, `codex` and `claude` on PATH, so it needs
 no network and no account with any vendor. Run it after a Cursor, Antigravity, Codex or Claude Code
 upgrade, alongside re-checking what `--mode ask`, `--mode plan`, `-s read-only` and claude's
 `--tools` list actually block.

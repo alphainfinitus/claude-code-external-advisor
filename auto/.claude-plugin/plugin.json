@@ -1,0 +1,14 @@
+{
+  "name": "external-advisor-auto",
+  "description": "Automatic mode for external-advisor. Claude asks the advisor by itself at key moments. Each run takes minutes, uses quota, and sends a short version of your chat to the provider you picked, without asking each time.",
+  "version": "1.0.0",
+  "author": {
+    "name": "Mridul Kumar"
+  },
+  "homepage": "https://github.com/alphainfinitus/claude-code-external-advisor",
+  "repository": "https://github.com/alphainfinitus/claude-code-external-advisor",
+  "license": "MIT",
+  "dependencies": [
+    "external-advisor"
+  ]
+}

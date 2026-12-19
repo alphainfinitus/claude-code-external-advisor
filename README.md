@@ -85,6 +85,10 @@ research what changed in the Antigravity CLI this month
 - Name a model in your request to use it for that one run.
 - Say `change the external advisor models` to change the defaults.
 
+**Automatic mode** is off by default. With it on, Claude asks the advisor by itself at key moments of longer tasks.
+Each run takes minutes, uses quota, and sends a short version of your chat to your chosen provider without asking each time.
+Say `turn on automatic mode for the external advisor` to start it, and `turn off automatic mode` to stop it.
+
 ## Limits
 
 - The advisor runs read-only, using its own CLI's guard. That is not a security boundary.

@@ -8,9 +8,10 @@
  *   node --test run.test.mjs
  */
 import { strict as assert } from 'node:assert';
-import { execFileSync } from 'node:child_process';
+import { execFileSync, spawnSync } from 'node:child_process';
 import {
   chmodSync,
+  cpSync,
   existsSync,
   lstatSync,
   mkdirSync,
@@ -2999,5 +3000,66 @@ describe('claude resume', () => {
     const last = readFileSync(log, 'utf8').trim().split('\n').pop();
     assert.ok(last.includes('[resume][codex-thread-1]'), last);
     assert.equal(last.includes('[-m]'), false);
+  });
+});
+
+describe('automatic mode', () => {
+  const AUTO = join(PLUGIN_DIR, 'auto');
+
+  /**
+   * Runs the hook the way Claude Code does, through a shell with CLAUDE_PLUGIN_ROOT set. Both
+   * variables the hook reads are removed first, because this suite may itself be running inside
+   * Claude Code or inside an advisor run.
+   */
+  function startSession(env, pluginRoot = AUTO) {
+    const { hooks } = JSON.parse(readFileSync(join(pluginRoot, 'hooks', 'hooks.json'), 'utf8'));
+    const clean = { ...process.env };
+    delete clean.CLAUDE_CODE_SESSION_ATTENDED;
+    delete clean.EXTERNAL_ADVISOR_RUN;
+    return spawnSync('sh', ['-c', hooks.SessionStart[0].hooks[0].command], {
+      encoding: 'utf8',
+      env: { ...clean, CLAUDE_PLUGIN_ROOT: pluginRoot, ...env },
+    });
+  }
+
+  it('prints the reminder in a session someone is watching', () => {
+    // The variable is undocumented. If a Claude Code version drops it, the reminder must still
+    // print, or automatic mode would turn itself off without a word.
+    const reminder = readFileSync(join(AUTO, 'reminder.md'), 'utf8');
+    for (const env of [{ CLAUDE_CODE_SESSION_ATTENDED: '1' }, {}]) {
+      const out = startSession(env);
+      assert.equal(out.status, 0, out.stderr);
+      assert.equal(out.stdout, reminder);
+    }
+  });
+
+  it('stays silent in unattended sessions', () => {
+    // A `claude -p` script or a scheduled run would otherwise spend quota on advice nobody reads.
+    const out = startSession({ CLAUDE_CODE_SESSION_ATTENDED: '0' });
+    assert.equal(out.status, 0, out.stderr);
+    assert.equal(out.stdout, '');
+  });
+
+  it('stays silent inside an advisor run', () => {
+    // An advisor that loads the user's hooks would otherwise be told to ask an advisor itself.
+    const out = startSession({ EXTERNAL_ADVISOR_RUN: '1' });
+    assert.equal(out.status, 0, out.stderr);
+    assert.equal(out.stdout, '');
+  });
+
+  it('prints from a plugin folder with a space in its path', () => {
+    // Unquoted, the path splits in two, and the hook fails instead of printing.
+    const copy = join(tmp('auto'), 'a b');
+    cpSync(AUTO, copy, { recursive: true });
+    const out = startSession({}, copy);
+    assert.equal(out.status, 0, out.stderr);
+    assert.equal(out.stdout, readFileSync(join(AUTO, 'reminder.md'), 'utf8'));
+  });
+
+  it('ships no hook in the main plugin', () => {
+    // Nobody gets a hook they did not ask for, so it must live only in the plugin they opt into.
+    assert.equal(existsSync(join(PLUGIN_DIR, 'hooks')), false);
+    const manifest = JSON.parse(readFileSync(join(PLUGIN_DIR, '.claude-plugin', 'plugin.json'), 'utf8'));
+    assert.equal('hooks' in manifest, false);
   });
 });
