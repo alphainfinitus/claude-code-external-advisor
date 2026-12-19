@@ -462,6 +462,12 @@ these happened:
 - **The picked model wrote the answer**, and another model only did earlier work. Then `answeredBy`
   is the picked model itself. Say that instead, and name the other model from `error`.
 
+**A failed `claude` run can hold another model's text too.** If the run failed for some other reason,
+there is no `answeredBy`. A `warnings` entry names the other model instead, and says when the text in
+`lastAssistantText` may be from it. If you relay that text, say so. If a run answered but Claude Code
+never named the model, the run still counts as ok, and a `warnings` entry says the model could not be
+confirmed. Pass that on with the answer.
+
 Every run also carries `isolated`, true when the provider ran under its own home (see Config). It
 is always false on `claude`, where `--safe-mode` does that job.
 A `cursor`, `agy` or `claude` run carries `budget`: `{maxModelCalls, modelCalls, toolCalls, stoppedBy, salvaged}`.
@@ -473,7 +479,8 @@ any stopped or timed-out run, including an agy run that gave up at its own deadl
 with `answeredBy`. On cursor, agy and claude `usage` is summed from per-call events, so it covers
 the stopped part too, except the one call that was in flight when the run was stopped. `usagePartial: true` marks any stopped or
 timed-out run: its `usage` is a floor, not the full spend. A run that ended with no answer may carry `lastAssistantText`. `warnings` lists
-anything the user should know, such as an isolated sign-in that fell back to the real home.
+anything the user should know, such as an isolated sign-in that fell back to the real home, or
+another model at work on a failed `claude` run.
 
 `codex` runs have no enforced budget yet, so nothing stops them early and their packets carry no
 budget note. agy's own `--print-timeout` sits after the soft stop and before the hard kill. If it
@@ -569,7 +576,7 @@ guard, untracked-only reviews, run-history isolation, both PR base-ref failures,
 all four providers end to end, the research verb's argument rules and scratch cleanup, the
 model-call budget, its salvage turn and its usage, the isolated provider home, and when the
 automatic mode reminder prints.
-130 tests. The suite stubs `gh`, `cursor-agent`, `agy`, `codex` and `claude` on PATH, so it needs
+138 tests. The suite stubs `gh`, `cursor-agent`, `agy`, `codex` and `claude` on PATH, so it needs
 no network and no account with any vendor. Run it after a Cursor, Antigravity, Codex or Claude Code
 upgrade, alongside re-checking what `--mode ask`, `--mode plan`, `-s read-only` and claude's
 `--tools` list actually block.

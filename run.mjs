@@ -695,9 +695,12 @@ const PROVIDERS = {
       return a;
     },
     // Exits 0 signed in, 1 signed out, in about 0.04s. Its output holds the user's email and
-    // organization, so it is never passed on.
+    // organization, so it is never passed on. On `review --pr` it starts inside someone else's
+    // code, so it gets the two flags that ignore project settings. They are an extra layer, not a
+    // fix for a known exploit: planted credential helpers and hooks did not run without them
+    // either, and the exit codes are the same with them (measured on 2.1.353 on 2026-12-19).
     async auth(run) {
-      const res = await run(['auth', 'status']);
+      const res = await run(['--safe-mode', '--restricted', 'auth', 'status']);
       return { ok: res.code === 0, raw: 'not signed in' };
     },
     // The `initialize` control request lists the models without a model call. Sign-in is asked
@@ -773,7 +776,8 @@ const PROVIDERS = {
     },
     // Only `is_error` can be trusted. Measured on 2.1.353 on 2026-12-18: a run stopped by SIGINT
     // exits 0, and a bad model id comes back with subtype "success". A stopped run has no `result`
-    // text, only `errors`.
+    // text, only `errors`. A result with no error and no text is a failure too, as on codex:
+    // otherwise it would read as a successful empty answer.
     parse(stdout) {
       const lines = stdout.trim().split('\n').filter(Boolean);
       for (let i = lines.length - 1; i >= 0; i--) {
@@ -785,13 +789,16 @@ const PROVIDERS = {
         }
         if (!o || o.type !== 'result') continue;
         const reason = o.result || (Array.isArray(o.errors) && o.errors.join('; ')) || o.subtype;
+        let error = null;
+        if (o.is_error) error = String(reason || 'Claude Code reported an error');
+        else if (!String(o.result || '').trim()) error = 'Claude Code returned no answer text';
         return {
-          ok: !o.is_error,
+          ok: !error,
           text: o.result,
           sessionId: o.session_id || null,
           // Covers this run only. `modelUsage` adds up across resumes, so it is not read.
           usage: o.usage || null,
-          error: o.is_error ? String(reason || 'Claude Code reported an error') : null,
+          error,
         };
       }
       return null;
@@ -1968,17 +1975,28 @@ async function invoke({
     : null;
   // Any work by another model fails the run. The answer is still returned, labelled with who wrote
   // it: the last model seen, which is the one asked for when only earlier turns were another's.
-  // Checked last, and only on a run that worked: a real error is never hidden, and the answer still
-  // counts as salvaged and is not repeated as lastAssistantText.
-  if (envelope.ok && model && p.otherModels) {
+  // Checked last, so the answer still counts as salvaged and is not repeated as lastAssistantText.
+  // A run that had already failed keeps its own error, and has no answer for `answeredBy` to label,
+  // so there the other model is only named in a warning.
+  if (model && p.otherModels) {
     const answeredModels = [...new Set([...res.models, ...(salvage ? salvage.models : [])])];
     const { asked, others } = p.otherModels(model, answeredModels);
-    if (others.length) {
+    const names = others.join(' and ');
+    if (!envelope.ok) {
+      if (others.length) {
+        const whose = envelope.lastAssistantText ? ` The text in \`lastAssistantText\` may be from ${names}.` : '';
+        warnings.push(`${asked} was asked for, but ${names} worked on this run before it failed.${whose}`);
+      }
+    } else if (!answeredModels.length) {
+      warnings.push(
+        `${asked} was asked for, but ${p.bin} did not say which model answered, so this could not be confirmed.`,
+      );
+    } else if (others.length) {
       envelope.ok = false;
       envelope.answeredBy = (salvage && salvage.lastModel) || res.lastModel;
       envelope.error = others.includes(envelope.answeredBy)
         ? `${asked} was asked for, but ${envelope.answeredBy} answered; the answer in \`result\` is not from the model you picked`
-        : `${asked} was asked for and wrote the answer in \`result\`, but ${others.join(' and ')} did part of the work before it`;
+        : `${asked} was asked for and wrote the answer in \`result\`, but ${names} did part of the work before it`;
     }
   }
   // Any stop or timeout already spent quota, and so did a run another model worked on. Running it

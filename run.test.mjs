@@ -229,18 +229,26 @@ function codexStub({
  * would be caught. Anything else is a run: `calls` tool turns, each one message with two parallel
  * tool calls, then the answer. SIGINT prints an is_error `result` and exits 0. `--resume` answers at
  * once. `errorText` fails the run the way the real one does: subtype "success", is_error true.
- * `argvLog` and `envLog` record runs only, one line each, with every argv element in brackets.
+ * `diesAfter` makes the last message before that failure text from `model`, not Claude Code's own
+ * error message. `answerText` is the answer of a run
+ * that works, and null leaves the `result` text out. `brokenList` makes the model list unreadable.
+ * `argvLog` and `envLog` record runs only, and `authLog` sign-in probes only, one line each, with
+ * every argv element in brackets.
  */
 function claudeStub({
   argvLog = '',
+  authLog = '',
   envLog = '',
   signedOut = false,
+  brokenList = false,
   model = 'claude-haiku-5-5',
   calls = 0,
   resumeModel = model,
+  answerText = 'stub review',
   resumeAnswer = 'salvaged answer',
   errorText = '',
   errorExit = 1,
+  diesAfter = '',
 } = {}) {
   const sid = '"session_id":"claude-sess-1"';
   const assistant = (id, from, block, output) =>
@@ -262,9 +270,9 @@ function claudeStub({
   ];
   const answer = (text, from) =>
     [
-      assistant('final', from, `{"type":"text","text":"${text}"}`, 1),
+      assistant('final', from, `{"type":"text","text":"${text || ''}"}`, 1),
       delta('end_turn', 5),
-      `{"type":"result","subtype":"success","is_error":false,"result":"${text}",${sid},` +
+      `{"type":"result","subtype":"success","is_error":false,${text === null ? '' : `"result":"${text}",`}${sid},` +
         '"usage":{"input_tokens":10,"output_tokens":5},"modelUsage":{"claude-haiku-5-5":{"inputTokens":999}}}',
     ]
       .map((l) => `echo '${l}'`)
@@ -288,14 +296,18 @@ function claudeStub({
   const initialized =
     '{"type":"control_response","response":{"subtype":"success","request_id":"1",' +
     `"response":{"models":${models},"account":{"email":"secret@example.com"}}}}`;
+  const unreadable = '{"type":"control_response","response":{"account":{"email":"secret@example.com"}}}';
   return [
-    `if [ "$1 $2" = 'auth status' ]; then`,
+    `case "$*" in *'auth status')`,
+    authLog ? `  printf '[%s]' "$@" >> "${authLog}"; echo >> "${authLog}"` : '',
     signedOut
       ? `  echo '{"loggedIn":false,"email":"secret@example.com"}'; exit 1`
       : `  echo '{"loggedIn":true,"email":"secret@example.com","orgId":"org-secret"}'; exit 0`,
-    'fi',
+    '  ;;',
+    'esac',
     `case " $* " in *" --input-format "*)`,
     '  read -r line',
+    brokenList ? `  echo '${unreadable}'; echo 'no models for secret@example.com' >&2; exit 0` : '',
     `  case "$line" in *'"subtype":"initialize"'*) echo '${initialized}' ;; esac`,
     '  exit 0 ;;',
     'esac',
@@ -307,7 +319,9 @@ function claudeStub({
       ? [
           // A quoted heredoc, because the text may hold an apostrophe.
           "cat <<'EOF'",
-          assistant('err', '<synthetic>', JSON.stringify({ type: 'text', text: errorText }), 0),
+          diesAfter
+            ? assistant('half', model, JSON.stringify({ type: 'text', text: diesAfter }), 1)
+            : assistant('err', '<synthetic>', JSON.stringify({ type: 'text', text: errorText }), 0),
           `{"type":"result","subtype":"success","is_error":true,"result":${JSON.stringify(errorText)},${sid}}`,
           'EOF',
           `exit ${errorExit}`,
@@ -324,7 +338,7 @@ function claudeStub({
           ...turn.map((l) => `  echo '${l.replaceAll('%s', "'$i'")}'`),
           `  ${PAUSE}`,
           'done',
-          answer('stub review', model),
+          answer(answerText, model),
         ]),
   ]
     .filter(Boolean)
@@ -2717,6 +2731,32 @@ describe('claude provider', () => {
     assert.doesNotMatch(JSON.stringify(signedOut), /secret/);
   });
 
+  it('asks for sign-in with the flags that ignore project settings', () => {
+    // On `review --pr` the probe starts inside someone else's code, and it was sent without the
+    // flags that every run has.
+    const authLog = join(tmp('auth'), 'auth.log');
+    const { home, repo, bin } = setup('claudeauthargv', { authLog });
+
+    const out = runCli(['review', '--repo', repo], { home, bin });
+
+    assert.equal(out.ok, true, out.error);
+    assert.equal(readFileSync(authLog, 'utf8').trim(), '[--safe-mode][--restricted][auth][status]');
+  });
+
+  it('keeps account details out of doctor when the model list cannot be read', () => {
+    // The reply that lists the models also holds the account, so quoting a reply that could not be
+    // read would show the user's email.
+    const home = tmp('home');
+    writeConfig(home, CLAUDE);
+    const claude = claudeStub({ brokenList: true });
+    const bin = stubBin({ 'cursor-agent': cursorStub(), agy: agyStub(), codex: codexStub(), claude });
+
+    const out = runCli(['doctor'], { home, bin });
+
+    assert.equal(out.providers.claude.raw, 'could not read the model list');
+    assert.doesNotMatch(JSON.stringify(out), /secret/);
+  });
+
   it('reports why Claude Code failed, not just the exit code', () => {
     // The reason arrives in a result line whose subtype says "success".
     const errorText = "You've hit your usage limit - resets 3pm";
@@ -2832,6 +2872,93 @@ describe('claude provider', () => {
       out.error,
       'claude-fable-5-2 was asked for and wrote the answer in `result`, but claude-opus-5-5 did part of the work before it',
     );
+    assert.equal(out.doNotRerun, true);
+  });
+
+  it('names the other model when its text comes back from a failed run', () => {
+    // The check ran only on runs that worked, so a failed one returned another model's text in
+    // lastAssistantText and named that model nowhere.
+    const { home, repo, bin } = setup('claudefailedother', {
+      model: 'claude-opus-5-5',
+      diesAfter: 'half an answer',
+      errorText: 'API Error: 529 overloaded',
+    });
+
+    const out = runCli(['review', '--repo', repo, '--model', 'claude/claude-fable-5-2:high'], { home, bin });
+
+    assert.equal(out.ok, false);
+    assert.equal(out.error, 'API Error: 529 overloaded', 'the real reason must survive');
+    assert.equal(out.lastAssistantText, 'half an answer');
+    assert.equal('answeredBy' in out, false, 'nothing is in `result`, so nobody wrote it');
+    assert.deepEqual(out.warnings, [
+      'claude-fable-5-2 was asked for, but claude-opus-5-5 worked on this run before it failed. The text in `lastAssistantText` may be from claude-opus-5-5.',
+    ]);
+  });
+
+  it('names the other model on a failed run that has no text to label', () => {
+    // A stopped run can fail with tool calls only. Pointing at lastAssistantText would then name a
+    // field that is not there.
+    const { home, repo, bin } = setup('claudefailedsilent', { calls: 50, model: 'claude-opus-5-5', resumeAnswer: '' });
+
+    const out = runCli(['review', '--repo', repo, '--model', 'claude/claude-fable-5-2:high', '--max-calls', '2'], {
+      home,
+      bin,
+    });
+
+    assert.equal(out.ok, false);
+    assert.equal('lastAssistantText' in out, false);
+    assert.deepEqual(out.warnings, [
+      'claude-fable-5-2 was asked for, but claude-opus-5-5 worked on this run before it failed.',
+    ]);
+  });
+
+  it('adds no model warning to a failure that only the picked model worked on', () => {
+    // Most failures have nothing to do with the model, so a warning there would be noise. The
+    // second run names no model at all, and has no answer to doubt.
+    for (const diesAfter of ['half an answer', '']) {
+      const { home, repo, bin } = setup('claudefailedown', { diesAfter, errorText: 'API Error: 529 overloaded' });
+
+      const out = runCli(['review', '--repo', repo], { home, bin });
+
+      assert.equal(out.ok, false);
+      assert.equal('warnings' in out, false, JSON.stringify(out.warnings));
+    }
+  });
+
+  it('warns when it cannot tell which model answered', () => {
+    // With no model named in the output the check had nothing to compare, and passed in silence.
+    const { home, repo, bin } = setup('claudenomodel', { model: '' });
+
+    const out = runCli(['review', '--repo', repo], { home, bin });
+
+    assert.equal(out.ok, true, out.error);
+    assert.equal('answeredBy' in out, false);
+    assert.deepEqual(out.warnings, [
+      'claude-haiku-5-5 was asked for, but claude did not say which model answered, so this could not be confirmed.',
+    ]);
+  });
+
+  it('fails a run that ends with no answer text', () => {
+    // is_error is false here, so an empty or missing answer was returned as a successful one.
+    for (const answerText of ['', null]) {
+      const { home, repo, bin } = setup('claudeempty', { answerText });
+
+      const out = runCli(['review', '--repo', repo], { home, bin });
+
+      assert.equal(out.ok, false);
+      assert.equal(out.raw, 'Claude Code returned no answer text');
+    }
+  });
+
+  it('does not count an empty wrap-up as a salvaged answer', () => {
+    // An empty wrap-up read as a good answer, so a stopped run reported salvaged with nothing in it.
+    const { home, repo, bin } = setup('claudeemptywrap', { calls: 50, resumeAnswer: '' });
+
+    const out = runCli(['review', '--repo', repo, '--max-calls', '2'], { home, bin });
+
+    assert.equal(out.ok, false);
+    assert.match(out.error, /stopped at the 2-call budget, and the wrap-up turn did not answer/);
+    assert.equal(out.budget.salvaged, false);
     assert.equal(out.doNotRerun, true);
   });
 

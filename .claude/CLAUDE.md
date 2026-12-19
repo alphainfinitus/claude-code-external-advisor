@@ -19,7 +19,7 @@ duplicate either here.
 No build, no lint, no dependencies. The runner is stdlib-only Node (ESM, `.mjs`).
 
 ```bash
-node --test run.test.mjs                                         # full suite (~70s, 130 tests)
+node --test run.test.mjs                                         # full suite (~70s, 138 tests)
 node --test --test-name-pattern "write guard" run.test.mjs       # one describe/it by name
 node run.mjs doctor                                              # health check: binary, auth, live model list, resolved paths
 claude plugin validate . --strict                                # manifest check
@@ -183,13 +183,16 @@ Ten are optional:
 - `auth(run)` — `{ok, raw}` from a cheap sign-in probe, for a CLI whose `listModels` is expensive.
   `invoke()` prefers it; a provider without one is probed with `listModels`. claude's `listModels`
   must ask `auth` first, because a signed-out `claude` still exits 0 and lists five models. Its
-  sign-in output and its model-list reply hold account details (email, organization), so neither is
-  ever passed on as `raw`.
+  `auth` sends `--safe-mode --restricted` too, as an extra layer: on `review --pr` it starts inside
+  someone else's code. Its sign-in output and its model-list reply hold account details (email,
+  organization), so neither is ever passed on as `raw`.
 - `otherModels(requested, answered)` — `{asked, others}`: which of the models that wrote messages
   are not the one asked for. claude has it, because Claude Code can answer with another model
   without failing. Any other model fails the run, and the envelope's `answeredBy` names the one
-  that wrote `result`. It compares `message.model`, never `modelUsage`: a web fetch uses haiku
-  inside, which shows up only there.
+  that wrote `result`. A run that failed for another reason keeps its own `error` and gets no
+  `answeredBy`; a `warnings` entry names the other model instead. A run that answered with no model
+  seen passes, with a warning that the model could not be confirmed. It compares `message.model`,
+  never `modelUsage`: a web fetch uses haiku inside, which shows up only there.
 - `resendModelOnResume` — a flag, not a function. A resume that names no model asks again for the
   model and effort of the session's newest run that exited 0. claude has it: whether it keeps the
   effort on its own was not measured, and `otherModels` is only checked on a run that asked for a
