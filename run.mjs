@@ -2,8 +2,8 @@
 /**
  * external-advisor runner.
  *
- * Invokes an external CLI coding agent in its read-only mode and returns a normalized JSON
- * envelope on stdout. Provider-specific argv lives in PROVIDERS so another
+ * Invokes another coding-agent CLI (cursor-agent, agy, codex or claude) in its read-only mode and
+ * returns a normalized JSON envelope on stdout. Provider-specific argv lives in PROVIDERS so another
  * CLI (gemini, say) can be added without touching run/guard/persistence logic.
  *
  * Usage:
@@ -24,13 +24,14 @@ import {
   mkdirSync,
   readdirSync,
   readFileSync,
+  realpathSync,
   rmSync,
   statSync,
   symlinkSync,
   writeFileSync,
 } from 'node:fs';
 import { homedir, tmpdir } from 'node:os';
-import { dirname, isAbsolute, join, resolve } from 'node:path';
+import { dirname, isAbsolute, join, relative, resolve, sep } from 'node:path';
 import { fileURLToPath } from 'node:url';
 
 const PLUGIN_DIR = dirname(fileURLToPath(import.meta.url));
@@ -136,6 +137,29 @@ function splitCodexEffort(model) {
   return { id: raw.slice(0, cut), effort: suffix, error: null };
 }
 
+/** The levels `claude --effort` takes, as `claude --help` lists them on Claude Code 2.1.353. */
+const CLAUDE_EFFORTS = ['low', 'medium', 'high', 'xhigh', 'max'];
+
+/**
+ * Splits a claude model id into `{id, effort, error}`, the same shape as splitCodexEffort:
+ * claude-fable-5-2:high, with the effort optional. Only full ids pass. A short name like "fable"
+ * moves to a new model on its own, so nobody could tell whether the model that answered is the one
+ * that was asked for.
+ */
+function splitClaudeEffort(model) {
+  const raw = model || '';
+  const cut = raw.lastIndexOf(':');
+  const id = cut < 0 ? raw : raw.slice(0, cut);
+  const effort = cut < 0 ? '' : raw.slice(cut + 1);
+  let error = null;
+  if (!id.startsWith('claude-')) {
+    error = `claude models need the full id starting with "claude-", like claude-fable-5-2; got "${raw}"`;
+  } else if (cut >= 0 && !CLAUDE_EFFORTS.includes(effort)) {
+    error = `unknown claude effort "${effort}" in model "${raw}"; valid efforts are ${CLAUDE_EFFORTS.join(', ')}`;
+  }
+  return error ? { id: raw, effort: '', error } : { id, effort, error };
+}
+
 /**
  * The human sentence inside a codex error. `turn.failed` and the top-level `error` event carry the
  * API's own JSON response as a STRING, so the readable part - "The 'gpt-6-astra' model is not
@@ -169,22 +193,37 @@ function agyPrintTimeout(timeoutSeconds) {
 /**
  * Provider adapters. This table is the only place that knows a CLI's flags or output format.
  * `buildArgs` must produce a read-only invocation, and it returns the FULL argv including the
- * prompt, because the CLIs disagree about where the prompt goes. `readOnlyStrength` says how
- * strong that guard is: "dispatch" means the CLI refuses the tool call, "prompt" means the model
- * is only told not to write. `webAccess` says how much of the web that CLI reached when it was
- * last tried: "full" means both web search and URL fetch worked, "restricted" means at least one
- * of them is limited or was never proven, and `webNote` carries the detail with the date. Both are
- * measurements of what the CLI did, not vendor policy, so re-measure after a CLI upgrade. They are
+ * prompt, because the CLIs disagree about where the prompt goes. `web` is true when the job needs
+ * the web. `alsoRead` lists more folders the model may need to read: the top of the repository when
+ * wideTop() allows it, and on a resume the session's earlier run folders. Only claude reads
+ * these two: the other CLIs get the same argv either way.
+ * `readOnlyStrength` says how strong the read-only guard is: "dispatch" means the CLI refuses the
+ * tool call or never offers the tool, "prompt" means the model is only told not to write.
+ * `webAccess` says how much of the web that CLI reached when it was last tried: "full" means both
+ * web search and URL fetch worked, "restricted" means at least one of them is limited or was never
+ * proven, and `webNote` carries the detail with the date. Both are measurements of what the CLI did,
+ * not vendor policy, so re-measure after a CLI upgrade. claude's note also states which jobs get the
+ * web tools, which is this plugin's choice, so change it together with `web`. Both fields are
  * declared per CLI and never inferred, because `research` runs on whichever provider its job is
  * configured with and setup has to say what that CLI can reach before someone picks it.
  * `parse` returns the normalized {ok, text, sessionId, usage, error}, so nothing downstream knows
  * which CLI ran.
- * Four hooks are optional. `validateModel(model)` returns a user-facing error string, or null,
+ * Five hooks are optional. `validateModel(model)` returns a user-facing error string, or null,
  * for a model id this CLI cannot run; it is checked before any run directory exists.
  * `auth(run)` returns {ok, raw} for CLIs that can answer "signed in?" more cheaply than
- * listModels; a provider without one uses listModels as its probe.
+ * listModels; a provider without one uses listModels as its probe. Either may add `error` to a
+ * failure that signing in would not fix. It then replaces "<bin> is not signed in" and the sign-in
+ * hint. listModels adds `signedIn: true` when it knows the user is signed in all the same.
+ * `otherModels(requested, answered)` takes the model asked for and the ids `watch` saw writing
+ * messages, and returns {asked, others}: the requested id without its effort, and the answered ids
+ * that are a different model.
  * `verifySession(requested, returned)` and `warnings(run)` are the other two. `watch(event, state)`,
  * `env`, `selfTimeout` and `homeIsolation` are described where cursor and agy define them.
+ * Two optional flags. `resendModelOnResume` makes a resume that names no model ask again for the
+ * one the session last ran on. Without it such a resume sends no model and the CLI keeps its own.
+ * `confinesReads` says the CLI reads only its workspace and the folders it is given. The start folder
+ * then decides what a run with the web can send out, so invoke() refuses the home folder for it, and
+ * `resume` keeps a research follow-up in the folder the research read.
  */
 const PROVIDERS = {
   cursor: {
@@ -538,12 +577,12 @@ const PROVIDERS = {
         else for (const e of levels) models.push([`${m.slug}:${e}`, `${label} (${e})`]);
       }
       // `raw` is summarised, not verbatim: each catalogue entry carries the model's full system
-      // prompt, so the real stdout is a quarter of a megabyte. The other two providers print a
-      // line per model, and `raw` on success is only ever read by a human, so match them.
+      // prompt, so the real stdout is a quarter of a megabyte. cursor and agy print a line
+      // per model, and `raw` on success is only ever read by a human, so match them.
       const raw = models.map(([id, label]) => `${id}\t${label}`).join('\n');
       return { ok: true, models, raw };
     },
-    // --json prints one JSON event per line. Unparseable lines are skipped, as with the other two.
+    // --json prints one JSON event per line. Unparseable lines are skipped, as on every provider.
     parse(stdout) {
       let sawObject = false;
       let sessionId = null;
@@ -593,6 +632,234 @@ const PROVIDERS = {
     // An unknown resume id exits 1 today rather than starting a fresh thread, and the returned
     // thread_id equals the requested one. This costs one comparison and is what would catch the
     // release that changes that, which is exactly how agy loses a conversation.
+    verifySession(requested, returned) {
+      return returned === requested;
+    },
+  },
+  claude: {
+    bin: 'claude',
+    installHint: 'npm install -g @anthropic-ai/claude-code',
+    loginHint: 'claude auth login  (opens a browser; the user must run this themselves)',
+    readOnly: '--tools without any write or shell tool',
+    // The model is never given a tool that writes or runs a command, so there is no call to refuse.
+    readOnlyStrength: 'dispatch',
+    webAccess: 'full',
+    webNote:
+      'Only `research` runs, and follow-ups to them, get the web tools; `review`, `advise` and `consult` cannot look anything up. WebSearch and WebFetch both worked under these flags, measured on Claude Code 2.1.353 on 2026-12-18.',
+    // The user's own CLAUDE_CODE_EFFORT_LEVEL beats --effort (measured on 2.1.353 on 2026-12-18),
+    // so it would replace the effort the model id asked for. Node leaves an undefined variable out
+    // of the child's environment.
+    env: { CLAUDE_CODE_EFFORT_LEVEL: undefined },
+    // No `homeIsolation`: --safe-mode already keeps the user's plugins, hooks, MCP servers and
+    // CLAUDE.md out, and a moved config folder loses the sign-in (measured on 2.1.353).
+    validateModel(model) {
+      return splitClaudeEffort(model).error;
+    },
+    // Claude Code keeps the model on a resume, but whether it keeps the effort was never measured.
+    // `otherModels` is also only checked on a run that asked for a model.
+    resendModelOnResume: true,
+    // --restricted does it; see buildArgs.
+    confinesReads: true,
+    // Claude Code can answer with another model without failing, as when Fable falls back to Opus.
+    // A [1m] ending or a date only spells the same model another way. Vertex lists its ids with the
+    // date after an @, like claude-haiku-4-5@20251001. Which name it then puts in `message.model`
+    // was not measured, so both spellings of the date are stripped.
+    otherModels(requested, answered) {
+      const base = (id) => id.replace(/\[1m\]$/, '').replace(/[-@]\d{8}$/, '');
+      const asked = splitClaudeEffort(requested).id;
+      return { asked, others: answered.filter((id) => base(id) !== base(asked)) };
+    },
+    // Measured on 2.1.353 on 2026-12-18. Either of --safe-mode and --restricted stops a hook
+    // planted in the workspace, and with neither it ran. Both are sent: the first also keeps the
+    // user's plugin tools out, the second also confines file reads to the workspace and the folders
+    // given with --add-dir. Those are the run directory and `alsoRead`.
+    // Never use plan mode here: it answered a haiku run with sonnet while `init` still said haiku.
+    // Workspace is the child process cwd. The `sandbox` config flag is ignored, as on agy and
+    // codex: there is no shell tool for it to restrict.
+    //
+    // Text hidden in the code it reads could talk an advisor that also has the web into sending
+    // project content to a website. So the web tools are off unless the caller asks for them.
+    buildArgs({ model, addDir, alsoRead = [], resume, prompt, web = false }) {
+      const a = [
+        '-p',
+        '--safe-mode',
+        '--restricted',
+        '--strict-mcp-config',
+        '--permission-mode',
+        'dontAsk',
+        '--permission-prompts',
+        'none',
+        '--output-format',
+        'stream-json',
+        '--verbose',
+        // Assistant events carry partial output counts; the final ones are only in these events.
+        '--include-partial-messages',
+        '--tools',
+        web ? 'Read,Grep,Glob,WebSearch,WebFetch' : 'Read,Grep,Glob',
+      ];
+      // The web tools need approval, and nobody is there to give it.
+      if (web) a.push('--allowedTools', 'WebSearch,WebFetch');
+      // A resume may name no model. Otherwise validateModel already refused a bad one, and
+      // reaching fail() here means a caller skipped the pre-flight check.
+      if (model) {
+        const { id, effort, error } = splitClaudeEffort(model);
+        if (error) fail(error);
+        a.push('--model', id);
+        if (effort) a.push('--effort', effort);
+      }
+      if (addDir) a.push('--add-dir', addDir, ...alsoRead);
+      if (resume) a.push('--resume', resume);
+      // After `--`, because --tools and --add-dir take several values and would swallow the prompt.
+      // Claude Code's Read returns a long file in parts: 1,258 of 1,773 lines of a real advise packet
+      // (measured on 2.1.353 on 2026-12-19). The newest turns are at the end of that packet, so a
+      // model that stopped after the first part would advise on an old state. The sentence names only
+      // "that file", so a wrap-up turn is not told to read anything more than its one-line file.
+      if (prompt) {
+        a.push(
+          '--',
+          `${prompt} If that file comes back in parts, keep reading it with \`offset\` until its last line before you answer, because the newest part is at the end.`,
+        );
+      }
+      return a;
+    },
+    // Exits 0 signed in, 1 signed out, in about 0.04s. Its output holds the user's email and
+    // organization, so it is never passed on. On `review --pr` it starts inside someone else's
+    // code, so it gets the two flags that ignore project settings. They are an extra layer, not a
+    // fix for a known exploit: planted credential helpers and hooks did not run without them
+    // either, and the exit codes are the same with them (measured on 2.1.353 on 2026-12-19).
+    // The flags also hide a sign-in kept in the user's settings file (`apiKeyHelper`, or a token
+    // under `env`). Runs have the same flags, so such a sign-in would not work there either.
+    // Exit 1 alone does not mean signed out: a Claude Code that does not know these flags exits 1
+    // too. Only its own `loggedIn: false` does.
+    async auth(run) {
+      const res = await run(['--safe-mode', '--restricted', 'auth', 'status']);
+      if (res.code === 0) return { ok: true };
+      let status = null;
+      try {
+        status = JSON.parse(res.stdout);
+      } catch {
+        // Not JSON, so it did not say. `status` stays null, which is the failure below.
+      }
+      if (!status || status.loggedIn !== false) {
+        return { ok: false, error: 'the claude sign-in could not be checked; updating Claude Code may help' };
+      }
+      return {
+        ok: false,
+        raw: "not signed in. A sign-in kept in Claude Code's settings file is not supported here, because the advisor ignores settings files on purpose.",
+      };
+    },
+    // The `initialize` control request lists the models without a model call. Sign-in is asked
+    // first because a signed-out CLI still exits 0 here and lists five models (measured on 2.1.353
+    // on 2026-12-18). The reply also has an `account` part, so it is never quoted, not even on
+    // failure.
+    async listModels(run) {
+      const signedIn = await this.auth(run);
+      if (!signedIn.ok) return { ...signedIn, models: [] };
+      const res = await run(
+        [
+          '-p',
+          '--safe-mode',
+          '--restricted',
+          '--strict-mcp-config',
+          '--input-format',
+          'stream-json',
+          '--output-format',
+          'stream-json',
+          '--verbose',
+        ],
+        '{"type":"control_request","request_id":"1","request":{"subtype":"initialize"}}\n',
+      );
+      let offered = null;
+      for (const line of res.stdout.split('\n')) {
+        try {
+          const o = JSON.parse(line);
+          if (o.type === 'control_response') offered = o.response.response.models;
+        } catch {
+          // Not JSON, or a reply in another shape. `offered` stays unset, which is the failure below.
+        }
+      }
+      if (res.code !== 0 || !Array.isArray(offered)) {
+        return { ok: false, models: [], signedIn: true, error: 'the claude model list could not be read' };
+      }
+      // Keyed by id, because short names repeat a full id. `default` only repeats another entry,
+      // under a label that names no model. An id that validateModel would refuse is left out, because
+      // picking it would make the config invalid for every job. Amazon Bedrock's ids are like that:
+      // us.anthropic.claude-opus-5-5 (measured on 2.1.353 on 2026-12-19).
+      const models = new Map();
+      let refused = false;
+      for (const m of offered) {
+        if (!m || !m.resolvedModel || m.value === 'default') continue;
+        const id = m.resolvedModel.replace(/\[1m\]$/, '');
+        const label = m.displayName || id;
+        const efforts = m.supportedEffortLevels || [];
+        // One id per model x effort, and a bare id only for a model with no efforts, as on codex.
+        const rows = efforts.length ? efforts.map((e) => [`${id}:${e}`, `${label} (${e})`]) : [[id, label]];
+        for (const [key, name] of rows) {
+          if (splitClaudeEffort(key).error) refused = true;
+          else if (!models.has(key)) models.set(key, name);
+        }
+      }
+      if (refused && !models.size) {
+        const error = "this account's model ids, such as Amazon Bedrock's, are not supported";
+        return { ok: false, models: [], signedIn: true, error };
+      }
+      const list = [...models];
+      return { ok: true, models: list, raw: list.map(([id, label]) => `${id}\t${label}`).join('\n') };
+    },
+    // Reads one stream-json event for the budget watchdog. Measured on 2.1.353 on 2026-12-18: one
+    // message.id is one model call, and it arrives as one `assistant` event per content block, so
+    // parallel tool calls share the id. Each of those events repeats a usage whose output count is
+    // partial, so usage comes from `message_delta` alone, which has the final counts once per
+    // message. `model` is the model that really wrote the message: `init` was seen naming another.
+    // "<synthetic>" marks Claude Code's own error messages. They give no text either: it would
+    // replace the last words the model wrote, and the same error is in the `result` line. `keep`
+    // drops tool results, which hold whole files, and the partial events.
+    watch(o) {
+      const message = o.type === 'assistant' && o.message && typeof o.message === 'object' ? o.message : null;
+      const byModel = message && message.model !== '<synthetic>';
+      const blocks = message && Array.isArray(message.content) ? message.content : [];
+      // Only turns that call tools count toward the budget, as on cursor.
+      const toolCall = blocks.some((b) => b && b.type === 'tool_use');
+      const delta = o.type === 'stream_event' && o.event && o.event.type === 'message_delta' ? o.event : null;
+      return {
+        sessionId: o.session_id || null,
+        toolCall,
+        modelCallId: toolCall ? message.id || null : null,
+        usage: (delta && delta.usage) || null,
+        text: byModel ? blocks.map((b) => (b && b.type === 'text' && b.text) || '').join('') : null,
+        model: byModel ? message.model || null : null,
+        keep: o.type === 'assistant' || o.type === 'result' || (o.type === 'system' && o.subtype === 'init'),
+      };
+    },
+    // Only `is_error` can be trusted. Measured on 2.1.353 on 2026-12-18: a run stopped by SIGINT
+    // exits 0, and a bad model id comes back with subtype "success". A stopped run has no `result`
+    // text, only `errors`. A result with no error and no text is a failure too, as on codex:
+    // otherwise it would read as a successful empty answer.
+    parse(stdout) {
+      const lines = stdout.trim().split('\n').filter(Boolean);
+      for (let i = lines.length - 1; i >= 0; i--) {
+        let o;
+        try {
+          o = JSON.parse(lines[i]);
+        } catch {
+          continue;
+        }
+        if (!o || o.type !== 'result') continue;
+        const reason = o.result || (Array.isArray(o.errors) && o.errors.join('; ')) || o.subtype;
+        let error = null;
+        if (o.is_error) error = String(reason || 'Claude Code reported an error');
+        else if (!String(o.result || '').trim()) error = 'Claude Code returned no answer text';
+        return {
+          ok: !error,
+          text: o.result,
+          sessionId: o.session_id || null,
+          // Covers this run only. `modelUsage` adds up across resumes, so it is not read.
+          usage: o.usage || null,
+          error,
+        };
+      }
+      return null;
+    },
     verifySession(requested, returned) {
       return returned === requested;
     },
@@ -713,9 +980,32 @@ function resolveModel(cfg, job, override) {
  * Finds the provider that issued a session id, by scanning run metadata. A session id is only
  * valid on the CLI that created it, so resume must not guess. The run's `scratch` flag comes back
  * with it, because a scratch run is the one kind resume cannot reproduce.
+ *
+ * A session has one run per follow-up. The newest run that named a model and worked wins, then the
+ * newest that named one and exited 0, then the newest that named one, then the newest of all. A run
+ * that worked comes first because a model id the CLI rejected is recorded too, and would be asked
+ * for again on every later follow-up. So would a model that another one stood in for. `answered` in
+ * meta.json says whether a run worked. The exit code does not: a stand-in exits 0, and a stopped run
+ * can exit with an error although its wrap-up answered. It decides only for a run without `answered`.
+ * `model` is null when no run named one: what meta.json holds then is a placeholder starting with "(".
+ * Newest is by `startedAt`, because follow-ups can sit in different repos' folders, and folder
+ * names do not sort by time across those and are only exact to the second.
+ *
+ * `web` is true when the session started as `research`, the one job that needs the web. A follow-up
+ * is recorded as `resume`, so every run of the session is checked, not just the newest. If the
+ * research run was pruned, the follow-up gets no web. That is the safe direction: it may fail to
+ * look something up, but it can never give the web to a session that started without it.
+ *
+ * `researchFolder` is the folder that research run read, or null. Unlike `runDirs` it can only come
+ * from meta.json, so the caller has to check it.
+ *
+ * `runDirs` holds the folders of the session's runs that are still there. Each is built from where
+ * the run was found, never from a path inside meta.json, because the advisor may read them all.
  */
 function findRunProvider(session) {
   if (!existsSync(RUNS)) return null;
+  const found = [];
+  const runDirs = [];
   for (const bucket of readdirSync(RUNS)) {
     let runs;
     try {
@@ -726,13 +1016,28 @@ function findRunProvider(session) {
     for (const run of runs) {
       try {
         const m = JSON.parse(readFileSync(join(RUNS, bucket, run, 'meta.json'), 'utf8'));
-        if (m.sessionId === session && Object.hasOwn(PROVIDERS, m.provider)) {
-          return { provider: m.provider, model: m.model, scratch: Boolean(m.scratch), isolated: Boolean(m.isolated) };
-        }
+        if (m.sessionId !== session || !Object.hasOwn(PROVIDERS, m.provider)) continue;
+        found.push(m);
+        runDirs.push(join(RUNS, bucket, run));
       } catch {}
     }
   }
-  return null;
+  const named = found.filter((m) => typeof m.model === 'string' && m.model && !m.model.startsWith('('));
+  const exitedOk = named.filter((m) => m.exitCode === 0);
+  const worked = named.filter((m) => (m.answered === undefined ? m.exitCode === 0 : m.answered === true));
+  const pool = [worked, exitedOk, named, found].find((runs) => runs.length);
+  if (!pool) return null;
+  const newest = pool.reduce((a, b) => (b.startedAt > a.startedAt ? b : a));
+  const research = found.find((m) => m.verb === 'research');
+  return {
+    provider: newest.provider,
+    model: named.length ? newest.model : null,
+    scratch: Boolean(newest.scratch),
+    isolated: Boolean(newest.isolated),
+    web: Boolean(research),
+    researchFolder: (research && research.workspace) || null,
+    runDirs,
+  };
 }
 
 /**
@@ -782,6 +1087,49 @@ function git(repo, args, input) {
     return gitStrict(repo, args, input);
   } catch {
     return '';
+  }
+}
+
+/**
+ * The top of the repository that holds `dir`, or '' outside one. Only git's own newline is cut: a
+ * folder name may end in a space, and trim() would turn it into a path that does not exist.
+ */
+function repoTop(dir) {
+  return git(dir, ['rev-parse', '--show-toplevel']).replace(/\r?\n$/, '');
+}
+
+/**
+ * True when `dir` is the user's home folder or a folder above it. Real paths are compared, because
+ * git resolves symlinks and the others do not. Throws when either path cannot be resolved, because
+ * the callers need opposite answers then: wideTop() reads less, and invoke() still runs.
+ */
+function holdsHome(dir) {
+  const toHome = relative(realpathSync.native(dir), realpathSync.native(homedir()));
+  // On Windows the path to another drive is absolute, and a folder there is not above home.
+  return toHome !== '..' && !toHome.startsWith(`..${sep}`) && !isAbsolute(toHome);
+}
+
+/**
+ * The top of the workspace's repository, as a list for `alsoRead`, when a run that starts below it
+ * may read all of it. A review needs that, because its diff covers the whole repository. Empty in
+ * two cases where reading more is not worth the risk:
+ * - The run has the web. Text hidden in a file could talk it into sending out what it read, so it
+ *   gets only the folder it was started in.
+ * - The top is the user's home folder or a folder above it. Some people keep their home folder in
+ *   git, and a run started anywhere below would be given all of it.
+ *
+ * It asks git about the workspace, never about `repo`: for a PR review that is the PR's copy, and
+ * the user's own checkout must stay out of reach. A path that cannot be resolved means no widening,
+ * not a failed run.
+ */
+function wideTop(workspace, web) {
+  if (web) return [];
+  try {
+    const top = repoTop(workspace);
+    const [realTop, realStart] = [top, workspace].map((p) => realpathSync.native(p));
+    return holdsHome(top) || realTop === realStart ? [] : [top];
+  } catch {
+    return [];
   }
 }
 
@@ -880,15 +1228,30 @@ function pruneRuns(dir, keep) {
  * in sequence (agy's tool steps do not name the model turn that issued them). The session id is
  * taken from the first event that has one, distinct model calls are counted, and the run is
  * stopped once it starts call `maxModelCalls + 1` or reaches `softSeconds`. A stop is SIGINT
- * first, which cursor and agy both handle by aborting the turn and saving the session (agy still
- * prints its `result`), then SIGTERM and
+ * first, which cursor, agy and claude all handle by aborting the turn and saving the session (agy
+ * and claude still print a `result`), then SIGTERM and
  * SIGKILL if it does not exit. Only events the watcher marks `keep` are stored in `stdout`.
+ * `models` in the result holds each distinct model the watcher named, in the order seen, and
+ * `lastModel` the one named last, which can be one that was already seen earlier.
+ *
+ * `input`, when given, is written to the child's stdin, which is then closed. Runs never use it:
+ * it is for claude's model list, which is a request over stdin.
  */
 function runAgent(bin, argv, cwd, timeoutSeconds, opts = {}) {
-  const { env, watch, maxModelCalls, softSeconds } = opts;
+  const { env, watch, maxModelCalls, softSeconds, input } = opts;
   return new Promise((resolveP) => {
     const started = Date.now();
-    const child = spawn(bin, argv, { cwd, env: env || process.env, stdio: ['ignore', 'pipe', 'pipe'] });
+    const child = spawn(bin, argv, {
+      cwd,
+      env: env || process.env,
+      stdio: [input === undefined ? 'ignore' : 'pipe', 'pipe', 'pipe'],
+    });
+    if (input !== undefined) {
+      // A child that exits without reading closes the pipe, and an unhandled EPIPE would end the
+      // runner. Its exit code already says what went wrong.
+      child.stdin.on('error', () => {});
+      child.stdin.end(input);
+    }
     let stdout = '';
     let stderr = '';
     let timedOut = false;
@@ -899,6 +1262,8 @@ function runAgent(bin, argv, cwd, timeoutSeconds, opts = {}) {
     let streamedUsage = null;
     let pending = '';
     const modelCalls = new Set();
+    const models = new Set();
+    let lastModel = null;
     // Per run, never per provider: a salvage turn must not inherit the stopped run's state.
     const watchState = {};
     const timers = [];
@@ -932,6 +1297,10 @@ function runAgent(bin, argv, cwd, timeoutSeconds, opts = {}) {
       if (w.text) lastText = w.text;
       if (w.toolCall) toolCalls++;
       if (w.modelCallId) modelCalls.add(w.modelCallId);
+      if (w.model) {
+        models.add(w.model);
+        lastModel = w.model;
+      }
       if (w.usage) {
         streamedUsage = streamedUsage || {};
         for (const [k, v] of Object.entries(w.usage)) if (typeof v === 'number') streamedUsage[k] = (streamedUsage[k] || 0) + v;
@@ -981,6 +1350,8 @@ function runAgent(bin, argv, cwd, timeoutSeconds, opts = {}) {
         toolCalls,
         streamedUsage,
         modelCalls: modelCalls.size,
+        models: [...models],
+        lastModel,
         elapsedMs: Date.now() - started,
       });
     };
@@ -1036,10 +1407,11 @@ function whichBin(bin) {
 
 /**
  * The runner handed to a provider's listModels() and warnings(): same bin, same cwd, 60s cap.
- * It takes a full argv, so those helpers place their own prompt the way their CLI needs it.
+ * It takes a full argv, so those helpers place their own prompt the way their CLI needs it, and
+ * optionally the text to send on stdin.
  */
 function providerRunner(provider, cwd, env) {
-  return (argv) => runAgent(provider.bin, argv, cwd, 60, { env });
+  return (argv, input) => runAgent(provider.bin, argv, cwd, 60, { env, input });
 }
 
 /**
@@ -1092,10 +1464,40 @@ function buildEnvelope(provider, res, timeoutSeconds, resume) {
   return { ok: true, result: parsed.text, sessionId: parsed.sessionId, usage: parsed.usage || null };
 }
 
-function readPrompt(name) {
+/**
+ * The one sentence per prompt file that is false when the advisor is Claude too, as `[from, to]`.
+ * `from` is the file's exact text, line breaks included. research has no such sentence.
+ */
+const CLAUDE_PROMPT_SWAPS = {
+  review: [
+    `You were chosen because you are a *different model* — your value here
+is that you have not seen the reasoning that produced this code, so you have no reason to
+find it convincing.`,
+    'You did not do this work and have no stake in it: you have not seen the reasoning that produced this code, so you have no reason to find it convincing.',
+  ],
+  advise: [
+    `You were chosen because you are a different model — you have
+none of that agent's habits, and none of its investment in its own approach.`,
+    'You did not do this work and have no stake in its approach.',
+  ],
+  consult: [
+    `You were chosen because you are a *different model*: the value you add is
+independent judgement, not agreement.`,
+    'You did not do this work and have no stake in its approach: the value you add is independent judgement, not agreement.',
+  ],
+};
+
+/** Loads `prompts/<name>.md`. Only a `claude` run gets its sentence from CLAUDE_PROMPT_SWAPS. */
+function readPrompt(name, provider) {
   const p = join(PLUGIN_DIR, 'prompts', `${name}.md`);
   if (!existsSync(p)) fail(`missing prompt template: ${p}`);
-  return readFileSync(p, 'utf8');
+  const text = readFileSync(p, 'utf8');
+  const swap = provider === 'claude' && CLAUDE_PROMPT_SWAPS[name];
+  if (!swap) return text;
+  const [from, to] = swap;
+  // Fails rather than sending the old sentence: a reworded prompt would bring the false claim back.
+  if (!text.includes(from)) fail(`prompts/${name}.md changed; update CLAUDE_PROMPT_SWAPS`);
+  return text.replace(from, to);
 }
 
 /**
@@ -1108,7 +1510,7 @@ function collectDiff(repo, base, maxBytes, baseLabel) {
   const label = base ? `${baseLabel || base}...HEAD (merge-base)` : 'uncommitted working tree (vs HEAD)';
   // Diff paths are relative to the top of the repository whatever the cwd, while a pathspec is
   // relative to the cwd, so with `--repo` a subdirectory the exclusions are run from the top.
-  const top = git(repo, ['rev-parse', '--show-toplevel']).trim() || repo;
+  const top = repoTop(repo) || repo;
   const excluded = generatedFiles(top, range);
   // Pathspec magic, so the stat and the body agree on what was left out.
   const spec = excluded.length
@@ -1488,6 +1890,8 @@ async function invoke({
   extraMeta,
   maxModelCalls,
   isolated: preferIsolated,
+  web,
+  earlierRunDirs = [],
 }) {
   // Checked before the packet is written or the provider spawns: outside a repo both fingerprints
   // are null, so the run would report `treeChanged: false` having verified nothing.
@@ -1512,6 +1916,22 @@ async function invoke({
   if (p.validateModel && model) {
     const bad = p.validateModel(model);
     if (bad) fail(bad);
+  }
+  // Text hidden in a file could talk a run that has the web into sending out what it read. wideTop()
+  // only stops such a run from getting more than its start folder, which is no help when that folder
+  // already is the home folder.
+  if (web && p.confinesReads) {
+    let atHome = false;
+    try {
+      atHome = holdsHome(ws);
+    } catch {
+      // A home folder that does not exist holds nothing to read.
+    }
+    if (atHome) {
+      fail(
+        `${ws} is your home folder or a folder above it. Research can use the web, so it will not read your whole home folder. Start it in the project's own folder, or add --scratch if the question is not about a project.`,
+      );
+    }
   }
   if (!whichBin(p.bin)) {
     fail(`${p.bin} not found on PATH`, { installHint: p.installHint, thenRun: p.loginHint });
@@ -1547,8 +1967,13 @@ async function invoke({
     }
   }
   if (!probe.ok) {
+    // A probe with an `error` of its own failed for a reason that signing in would not fix.
+    if (probe.error) fail(probe.error);
     fail(`${p.bin} is not signed in`, { raw: String(probe.raw || '').slice(0, 1000), thenRun: p.loginHint });
   }
+
+  // Before the run folder exists, so nothing that goes wrong here can leave one without a meta.json.
+  const alsoRead = [...wideTop(ws, web), ...earlierRunDirs];
 
   const runDir = join(RUNS, slug(repo), `${runId()}-${verb}`);
   mkdirSync(runDir, { recursive: true });
@@ -1568,14 +1993,18 @@ async function invoke({
     model,
     workspace: ws,
     addDir: runDir,
+    alsoRead,
     sandbox: cfg.sandbox,
     resume,
     timeoutSeconds,
     prompt,
+    web,
   });
   // The soft deadline leaves room for the wrap-up turn inside the same timeoutSeconds.
   const softSeconds = budget ? timeoutSeconds - Math.min(120, timeoutSeconds * 0.25) : null;
-  const runEnv = p.env ? { ...home.env, ...p.env } : home.env;
+  // EXTERNAL_ADVISOR_RUN tells a hook that it is running inside an advisor, so an advisor that
+  // loads the user's hooks is never told to ask an advisor itself.
+  const runEnv = { ...home.env, ...p.env, EXTERNAL_ADVISOR_RUN: '1' };
   const startedAt = new Date().toISOString();
   const res = await runAgent(p.bin, argv, ws, timeoutSeconds, {
     env: runEnv,
@@ -1613,10 +2042,12 @@ async function invoke({
       model,
       workspace: ws,
       addDir: runDir,
+      alsoRead,
       sandbox: cfg.sandbox,
       resume: res.sessionId,
       timeoutSeconds: remaining,
       prompt: `Read the file ${wrapPath} and follow it exactly.`,
+      web,
     });
     salvage = await runAgent(p.bin, wrapArgv, ws, remaining, { env: runEnv, watch: p.watch, maxModelCalls: 1 });
   }
@@ -1691,8 +2122,37 @@ async function invoke({
         salvaged: Boolean(salvage && envelope.ok),
       }
     : null;
-  // Any stop or timeout already spent quota. Running it again spends it again.
-  const doNotRerun = Boolean(res.stoppedBy || res.timedOut || selfTimedOut || (salvage && salvage.timedOut));
+  // Any work by another model fails the run. The answer is still returned, labelled with who wrote
+  // it: the last model seen, which is the one asked for when only earlier turns were another's.
+  // Checked last, so the answer still counts as salvaged and is not repeated as lastAssistantText.
+  // A run that had already failed keeps its own error, and has no answer for `answeredBy` to label,
+  // so there the other model is only named in a warning.
+  if (model && p.otherModels) {
+    const answeredModels = [...new Set([...res.models, ...(salvage ? salvage.models : [])])];
+    const { asked, others } = p.otherModels(model, answeredModels);
+    const names = others.join(' and ');
+    if (!envelope.ok) {
+      if (others.length) {
+        const whose = envelope.lastAssistantText ? ` The text in \`lastAssistantText\` may be from ${names}.` : '';
+        warnings.push(`${asked} was asked for, but ${names} worked on this run before it failed.${whose}`);
+      }
+    } else if (!answeredModels.length) {
+      warnings.push(
+        `${asked} was asked for, but ${p.bin} did not say which model answered, so this could not be confirmed.`,
+      );
+    } else if (others.length) {
+      envelope.ok = false;
+      envelope.answeredBy = (salvage && salvage.lastModel) || res.lastModel;
+      envelope.error = others.includes(envelope.answeredBy)
+        ? `${asked} was asked for, but ${envelope.answeredBy} answered; the answer in \`result\` is not from the model you picked`
+        : `${asked} was asked for and wrote the answer in \`result\`, but ${names} did part of the work before it`;
+    }
+  }
+  // Any stop or timeout already spent quota, and so did a run another model worked on. Running it
+  // again spends it again.
+  const doNotRerun = Boolean(
+    res.stoppedBy || res.timedOut || selfTimedOut || (salvage && salvage.timedOut) || envelope.answeredBy,
+  );
 
   const meta = {
     verb,
@@ -1718,6 +2178,10 @@ async function invoke({
     usagePartial,
     isolated: home.isolated,
     budget: budgetReport,
+    ...(envelope.answeredBy ? { answeredBy: envelope.answeredBy } : {}),
+    // For findRunProvider, which picks the model of the next follow-up. The write guard is left out
+    // on purpose: a changed file says nothing about which model answered.
+    ...(p.resendModelOnResume ? { answered: envelope.ok } : {}),
     startedAt,
     ...(extraMeta || {}),
   };
@@ -1748,15 +2212,20 @@ async function invoke({
     // Name the root that moved. "Inspect `git status`" was the only advice given, and it is the
     // wrong advice when the write landed in a throwaway workspace: that directory is deleted on
     // the way out, so there is nothing to inspect, and the repository is clean.
+    // On a resume the second folder is the one a research run read. That is the user's own, so it is
+    // still there to inspect.
+    const second = resume ? 'research folder' : 'throwaway workspace';
     const moved =
       repoChanged && wsChanged
-        ? `Both the repository at ${repo} and the throwaway workspace at ${ws} changed during this run.`
+        ? `Both the repository at ${repo} and the ${second} at ${ws} changed during this run.`
         : repoChanged
           ? `The repository at ${repo} changed during this run.`
-          : `The throwaway workspace at ${ws} changed during this run, and the repository at ${repo} did not.`;
+          : `The ${second} at ${ws} changed during this run, and the repository at ${repo} did not.`;
     const next = repoChanged
       ? 'Inspect `git status` in the repository before trusting this output.'
-      : 'That workspace is deleted when the run ends, so there is nothing left to inspect. Your code was not touched, but the model wrote where it was told it could not, so treat the answer as untrusted and check the provider is still read-only.';
+      : resume
+        ? 'Inspect `git status` in that folder before trusting this output.'
+        : 'That workspace is deleted when the run ends, so there is nothing left to inspect. Your code was not touched, but the model wrote where it was told it could not, so treat the answer as untrusted and check the provider is still read-only.';
     out.changedRoots = changedRoots;
     out.guardViolation = `${moved} A read-only advisor must not write. ${next}`;
   }
@@ -1793,7 +2262,7 @@ function configuredProviders(cfg) {
 /**
  * Health check for every registered provider, not only the configured ones, so setup can offer
  * whatever is installed. `ok` is true when the config parses cleanly and every provider named in
- * models is installed and authenticated.
+ * models is installed, authenticated, and has no `error`.
  */
 async function doctorReport(cfg, repo) {
   const errors = configErrors(cfg);
@@ -1843,6 +2312,10 @@ async function doctorReport(cfg, repo) {
           );
         }
       }
+    } else if (list.error) {
+      // Signing in would not fix this one, so it carries no sign-in hint.
+      entry.authenticated = Boolean(list.signedIn);
+      entry.error = list.error;
     } else {
       entry.error = `${p.bin} is not signed in`;
       entry.installHint = p.installHint;
@@ -1855,7 +2328,9 @@ async function doctorReport(cfg, repo) {
   }
   const ok =
     errors.length === 0 &&
-    configuredProviders(cfg).every((n) => Object.hasOwn(providers, n) && providers[n].authenticated);
+    configuredProviders(cfg).every(
+      (n) => Object.hasOwn(providers, n) && providers[n].authenticated && !providers[n].error,
+    );
   return {
     ok,
     stateRoot: ROOT,
@@ -1968,7 +2443,7 @@ async function main() {
       }
       const p = PROVIDERS[name];
       const list = await p.listModels(providerRunner(p, repo));
-      process.stdout.write(`${String(list.raw || '').trim()}\n`);
+      process.stdout.write(`${String(list.error || list.raw || '').trim()}\n`);
       if (!list.ok) bad = true;
     }
     process.exitCode = bad ? 1 : 0;
@@ -2007,8 +2482,9 @@ async function main() {
           : pr
             ? [pr.title, pr.body].filter(Boolean).join('\n\n')
             : '(none supplied)';
+      const picked = resolveModel(cfg, 'review', args.model);
       const body = [
-        readPrompt('review'),
+        readPrompt('review', picked.provider),
         '',
         '---',
         '',
@@ -2052,7 +2528,6 @@ async function main() {
             : ['(Only the lock and generated files listed above changed.)']),
         '',
       ].join('\n');
-      const picked = resolveModel(cfg, 'review', args.model);
       return await invoke({
         cfg,
         verb: 'review',
@@ -2104,8 +2579,9 @@ async function main() {
       args.question && args.question !== true
         ? args.question
         : 'No specific question - give the agent your general assessment of how this work is going.';
+    const picked = resolveModel(cfg, 'advise', args.model);
     const body = [
-      readPrompt('advise'),
+      readPrompt('advise', picked.provider),
       '',
       '---',
       '',
@@ -2129,7 +2605,6 @@ async function main() {
     if (source.kind === 'transcript') {
       extraMeta.contextWarning = `Auto-forwarded the transcript for session ${source.sessionId} (last activity ${source.ageSeconds}s ago). If this is running inside a subagent, that is the PARENT conversation, not your own work - discard this answer and re-run with --context <file>.`;
     }
-    const picked = resolveModel(cfg, 'advise', args.model);
     return invoke({
       cfg,
       verb: 'advise',
@@ -2147,8 +2622,8 @@ async function main() {
     const packetFile = args.packet;
     if (!packetFile || packetFile === true) fail('consult requires --packet <file>');
     if (!existsSync(packetFile)) fail(`packet file not found: ${packetFile}`);
-    const body = [readPrompt('consult'), '', '---', '', readFileSync(packetFile, 'utf8'), ''].join('\n');
     const picked = resolveModel(cfg, 'consult', args.model);
+    const body = [readPrompt('consult', picked.provider), '', '---', '', readFileSync(packetFile, 'utf8'), ''].join('\n');
     return invoke({
       cfg,
       verb: 'consult',
@@ -2215,6 +2690,7 @@ async function main() {
         packetBody: body,
         timeoutSeconds,
         maxModelCalls: modelCallBudget('research'),
+        web: true,
         // Recorded so a later reader of meta.json knows the model never saw the repository.
         // `resume` has no workspace flag, so it cannot reproduce a scratch run.
         extraMeta: scratch ? { scratch: true } : undefined,
@@ -2237,18 +2713,31 @@ async function main() {
         `no run found for session "${session}"; resume only works from the state directory that started it or the run was pruned (keepRuns)`,
       );
     }
-    // The throwaway workspace was deleted when the research run ended, and resume passes no
-    // workspace, so `ws` would fall back to the repository - the code --scratch existed to keep
-    // the model away from. `resume --scratch` is not the answer either: resume never reads that
-    // flag, so it would silently do the same thing.
+    // The throwaway workspace was deleted when the research run ended, so a follow-up could only run
+    // in the repository - the code --scratch existed to keep the model away from. `resume --scratch`
+    // is not the answer either: resume never reads that flag, so it would silently do the same thing.
     if (origin.scratch) {
       fail(
         'cannot resume a scratch run; its workspace was deleted and a resume would run in the repository. Start a fresh research --scratch run instead.',
       );
     }
-    // No model unless explicitly given: a resumed session keeps the model it started with, so
-    // defaulting here would silently answer a review follow-up with the consult model.
-    let model = null;
+    // A follow-up to research keeps the web, so it must not read more than the research did. The
+    // current folder may hold more, so it is never the fallback here.
+    let workspace;
+    if (origin.web && PROVIDERS[origin.provider].confinesReads) {
+      workspace = origin.researchFolder;
+      if (!workspace) {
+        fail('this session does not say which folder its research run read, so it cannot be resumed. Start a fresh research run instead.');
+      }
+      if (!isRepo(workspace)) {
+        fail(
+          `this session's research run read ${workspace}, and that folder is gone or no longer inside a git repository. A follow-up can use the web, so it will not run in another folder. Start a fresh research run instead.`,
+        );
+      }
+    }
+    // Never a model from config: a resumed session keeps the model it started with, so defaulting
+    // here would silently answer a review follow-up with the consult model.
+    let model = PROVIDERS[origin.provider].resendModelOnResume ? origin.model : null;
     if (args.model && args.model !== true) {
       const spec = String(args.model);
       if (spec.includes('/')) {
@@ -2265,6 +2754,7 @@ async function main() {
       cfg,
       verb: 'resume',
       repo,
+      workspace,
       provider: origin.provider,
       model,
       packetBody: `${message}\n`,
@@ -2272,6 +2762,8 @@ async function main() {
       maxModelCalls: modelCallBudget('resume'),
       // The session lives under the home the original run used.
       isolated: origin.isolated,
+      web: origin.web,
+      earlierRunDirs: origin.runDirs,
       resume: session,
     });
   }

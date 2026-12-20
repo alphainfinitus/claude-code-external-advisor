@@ -1,6 +1,6 @@
-# Runs the runner's regression suite. The tests stub `gh`, `cursor-agent`, `agy` and `codex` as
-# shell scripts on PATH and keep every repository under the OS temp directory, so a runner needs
-# nothing but git and Node: no network, no account with any vendor, no secrets.
+# Runs the runner's regression suite. The tests stub `gh`, `cursor-agent`, `agy`, `codex` and
+# `claude` as shell scripts on PATH and keep every repository under the OS temp directory, so a
+# runner needs nothing but git and Node: no network, no account with any vendor, no secrets.
 name: tests
 
 on:
@@ -63,3 +63,6 @@ jobs:
       # runs as a marketplace check, which still reaches plugin.json through the entry. The repo's
       # CLAUDE.md sits in .claude/, because a plugin-root CLAUDE.md warns and fails --strict.
       - run: claude plugin validate . --strict
+
+      # The automatic mode plugin has its own manifest and hook file.
+      - run: claude plugin validate ./auto --strict

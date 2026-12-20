@@ -8,7 +8,12 @@
     {
       "name": "external-advisor",
       "source": "./",
-      "description": "Get a second opinion from a non-Claude model through the Cursor, Antigravity or OpenAI Codex CLI, without leaving Claude Code."
+      "description": "Get a second opinion from another AI model, or a stronger Claude, through Claude Code, Cursor, Antigravity or Codex."
+    },
+    {
+      "name": "external-advisor-auto",
+      "source": "./auto",
+      "description": "Automatic mode for external-advisor. Claude asks the advisor by itself at key moments. Each run takes minutes, uses quota, and sends a short version of your chat to the provider you picked, without asking each time."
     }
   ]
 }
