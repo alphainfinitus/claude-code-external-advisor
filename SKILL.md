@@ -55,10 +55,13 @@ WebFetch. Every run reads only these folders:
 
 Other reads were refused when measured (Claude Code 2.1.353, 2026-12-18).
 
-`research` has the web, so it never gets more than its start folder. Neither do its follow-ups, while
-the `research` run is still in the run history. After that a follow-up may read the whole repository,
-but it no longer has the web. To cover the whole repository in `research`, start it at the top or pass
-`--repo <top>`.
+`research` has the web, so it never gets more than its start folder. Its follow-ups run in that same
+folder, wherever you start them, while the `research` run is still in the run history. After that a
+follow-up may read the whole repository, but it no longer has the web. To cover the whole repository in
+`research`, start it at the top or pass `--repo <top>`.
+
+`research` on claude is refused when its start folder is the user's home folder or a folder above it.
+Start it in the project's own folder, or use `--scratch` when the question is not about a project.
 
 **Web access is a risk on code someone else wrote.** Text hidden in that code could trick an advisor
 with web access into sending project content to a website. On claude only `research` can use the web,
@@ -471,6 +474,10 @@ runner uses the model of the newest one that finished. `--model` overrides it.
 On `claude`, only a follow-up to a `research` run can use the web. If that first run is no longer in
 the run history, the follow-up cannot either: start a fresh `research` run instead.
 
+That follow-up runs in the folder the `research` run read, not in the current one. If that folder is
+gone, or is no longer in a git repository, the follow-up is refused. Start a fresh `research` run then.
+Follow-ups to the other jobs run in the current folder.
+
 A resumed `review --pr` runs in the user's own checkout, not in the PR's copy, on every provider. So
 it may read files that are not in the PR, untracked ones included, and may see a different version of
 the code.
@@ -483,8 +490,9 @@ An id `codex` does not recognise fails outright rather than quietly starting a n
 
 Output is one JSON envelope on stdout: `{ok, result, verb, sessionId, runDir, packetPath, provider,
 model, usage, elapsedMs, treeChanged}`, plus `guardViolation` and `changedRoots` when `treeChanged`
-is true. `changedRoots` lists the paths that moved: the repository, the throwaway workspace, or
-both. A `research --scratch` run also carries `"scratch": true`.
+is true. `changedRoots` lists the paths that moved: the repository, the other folder the run used (a
+throwaway workspace, or the folder a `research` follow-up read), or both. A `research --scratch` run
+also carries `"scratch": true`.
 
 **`answeredBy` means another model did part of the run.** Only a `claude` run can carry it, for
 example when Fable falls back to Opus. It is a string: the model that wrote `result`. The run then
@@ -602,6 +610,8 @@ writing to the tree means something is wrong with the invocation. Say so loudly,
 - Only a throwaway workspace is listed (`research --scratch`, or `review --pr`): the user's code
   was not touched, and that directory is deleted when the run ends, so there is nothing to inspect.
   The invocation is still broken - a read-only run wrote a file - so the answer is untrusted.
+- Only the folder a `research` follow-up read is listed (`claude`, started from another folder): that
+  is the user's own folder, and it is still there. Have them check `git status` in it.
 
 Either way, run `EXTERNAL_ADVISOR_HOME="${CLAUDE_PLUGIN_DATA}" node "${CLAUDE_PLUGIN_ROOT}/run.mjs" doctor` and show `providers.<provider>.warnings` verbatim.
 On `agy` the usual cause is `toolPermission: always-proceed`, which leaves plan mode - an
@@ -618,7 +628,7 @@ guard, untracked-only reviews, run-history isolation, both PR base-ref failures,
 all four providers end to end, the research verb's argument rules and scratch cleanup, the
 model-call budget, its salvage turn and its usage, the isolated provider home, and when the
 automatic mode reminder prints.
-168 tests. The suite stubs `gh`, `cursor-agent`, `agy`, `codex` and `claude` on PATH, so it needs
+179 tests. The suite stubs `gh`, `cursor-agent`, `agy`, `codex` and `claude` on PATH, so it needs
 no network and no account with any vendor. Run it after a Cursor, Antigravity, Codex or Claude Code
 upgrade, alongside re-checking what `--mode ask`, `--mode plan`, `-s read-only` and claude's
 `--tools` list actually block.
@@ -632,7 +642,7 @@ The config file (`doctor` reports `configPath`):
 | `models.review` / `.advise` / `.consult` / `.research` | `"<provider>/<model>"`. Both halves required. On `codex` the model half usually ends in `:<effort>`; a bare id with no suffix is legal and runs at codex's default effort. `claude` ids work the same way, with Claude Code's default. |
 | `timeoutSeconds` | Hard kill for a run. Default 900. A cursor, agy or claude run is stopped and asked for its answer a little before it (up to 120s early). |
 | `maxModelCalls` | Per job: `{review, consult, advise, research, resume}`. Model calls a run may make before it is stopped and asked for its answer. Defaults 12 / 8 / 8 / 15 / 8. `--max-calls N` overrides one run. Enforced on cursor, agy and claude; codex ignores it for now. |
-| `isolateProviderHome` | Boolean, default `true`. Runs cursor under `<state>/provider-home/cursor-agent`, which links only the macOS keychain, so your Claude Code skills, plugins, hooks, user rules and MCP servers are not loaded into every model call. Runs agy under `<state>/provider-home/agy`, which links the macOS keychain, agy's sign-in token file and its own `settings.json`, so its plugins, skills, MCP servers and `GEMINI.md` are not loaded either; the settings link keeps your `toolPermission`. On both, workspace rules (the repo's own `AGENTS.md` / `CLAUDE.md`) still load. macOS only; elsewhere it does nothing. codex and claude ignore it. claude does not need it: `--safe-mode` keeps your plugins, hooks, MCP servers and `CLAUDE.md` out, and the repo's own `CLAUDE.md` is not loaded either. |
+| `isolateProviderHome` | Boolean, default `true`. Runs cursor under `<state>/provider-home/cursor-agent`, which links only the macOS keychain, so your Claude Code skills, plugins, hooks, user rules and MCP servers are not loaded into every model call. Runs agy under `<state>/provider-home/agy`, which links the macOS keychain, agy's sign-in token file and its own `settings.json`, so its plugins, skills, MCP servers and `GEMINI.md` are not loaded either; the settings link keeps your `toolPermission`. On both, workspace rules (the repo's own `AGENTS.md` / `CLAUDE.md`) still load. macOS only; elsewhere it does nothing. codex and claude ignore it. claude does not need it: `--safe-mode` keeps your plugins, hooks, MCP servers and `CLAUDE.md` out, and the repo's own `CLAUDE.md` is not loaded either. One exception: hooks set by a company admin ("managed" settings) still run. |
 | `keepRuns` | Run folders kept per repository. Default 20. |
 | `sandbox` | Boolean, default `true`. Cursor maps it to `--sandbox enabled` / `disabled`. agy, codex and claude ignore it. |
 | `maxDiffBytes` / `maxAdviseBytes` | Size caps, in JavaScript characters. Truncation is always reported. |

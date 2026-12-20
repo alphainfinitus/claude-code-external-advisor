@@ -97,12 +97,14 @@ Say `turn on automatic mode for the external advisor` to start it, and `turn off
 - Some advisors can use the web. Text hidden in code someone else wrote could trick one into sending project content to a website. A Claude advisor can use the web only for `research`, so there the risk is a `research` run that reads your project, and its follow-ups. Adding `--scratch` avoids it, because the advisor then sees no project. Other providers have their own web access, which this plugin does not limit.
 - A Claude advisor can't change files or run commands, and it reads only your project (or the PR's copy) and its own run folders. If you start in a subfolder:
   - `review`, `advise` and `consult` can read the whole repository, unless its top is your home folder or a folder above it.
-  - `research` reads only that subfolder, because it also has the web. Start it at the top of the repository to cover everything.
+  - `research` reads only that subfolder, because it also has the web. Follow-ups that can use the web stay in that subfolder too. Start it at the top of the repository to cover everything.
+- A Claude advisor refuses `research` in your home folder or a folder above it. Start it in your project's folder, or add `--scratch`.
 - The plugin checks your repo before and after each run. If any file changed, the run fails, even if you made the change.
 - Runs usually take 2 to 10 minutes.
 - Usage bills your own account. Claude runs count against your Claude plan, and on some plans Fable bills usage credits without asking first.
 - The cost is mostly the advisor's own back-and-forth: every model call re-sends everything it has read so far. On Claude, Cursor and Antigravity each run is capped at a number of model calls (12 for a review), then asked for its answer. Codex has no cap yet.
-- Claude runs do not load your plugins, hooks, MCP servers or `CLAUDE.md`. On macOS, Cursor and Antigravity run in their own home folder by default, so your own skills, plugins, hooks, rules and MCP servers are not loaded there either. `"isolateProviderHome": false` in the config turns that off. If the isolated home can't be set up, or sign-in fails there, the run uses your normal setup and says so in `warnings`.
+- Claude runs do not load your plugins, hooks, MCP servers or `CLAUDE.md`. One exception: hooks set by a company admin ("managed" settings) still run.
+- On macOS, Cursor and Antigravity run in their own home folder by default, so your own skills, plugins, hooks, rules and MCP servers are not loaded there. `"isolateProviderHome": false` in the config turns that off. If the isolated home can't be set up, or sign-in fails there, the run uses your normal setup and says so in `warnings`.
 
 ## License
 

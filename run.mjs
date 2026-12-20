@@ -219,8 +219,11 @@ function agyPrintTimeout(timeoutSeconds) {
  * that are a different model.
  * `verifySession(requested, returned)` and `warnings(run)` are the other two. `watch(event, state)`,
  * `env`, `selfTimeout` and `homeIsolation` are described where cursor and agy define them.
- * One optional flag: `resendModelOnResume` makes a resume that names no model ask again for the
+ * Two optional flags. `resendModelOnResume` makes a resume that names no model ask again for the
  * one the session last ran on. Without it such a resume sends no model and the CLI keeps its own.
+ * `confinesReads` says the CLI reads only its workspace and the folders it is given. The start folder
+ * then decides what a run with the web can send out, so invoke() refuses the home folder for it, and
+ * `resume` keeps a research follow-up in the folder the research read.
  */
 const PROVIDERS = {
   cursor: {
@@ -655,6 +658,8 @@ const PROVIDERS = {
     // Claude Code keeps the model on a resume, but whether it keeps the effort was never measured.
     // `otherModels` is also only checked on a run that asked for a model.
     resendModelOnResume: true,
+    // --restricted does it; see buildArgs.
+    confinesReads: true,
     // Claude Code can answer with another model without failing, as when Fable falls back to Opus.
     // A [1m] ending or a date only spells the same model another way. Vertex lists its ids with the
     // date after an @, like claude-haiku-4-5@20251001. Which name it then puts in `message.model`
@@ -991,6 +996,9 @@ function resolveModel(cfg, job, override) {
  * research run was pruned, the follow-up gets no web. That is the safe direction: it may fail to
  * look something up, but it can never give the web to a session that started without it.
  *
+ * `researchFolder` is the folder that research run read, or null. Unlike `runDirs` it can only come
+ * from meta.json, so the caller has to check it.
+ *
  * `runDirs` holds the folders of the session's runs that are still there. Each is built from where
  * the run was found, never from a path inside meta.json, because the advisor may read them all.
  */
@@ -1020,12 +1028,14 @@ function findRunProvider(session) {
   const pool = [worked, exitedOk, named, found].find((runs) => runs.length);
   if (!pool) return null;
   const newest = pool.reduce((a, b) => (b.startedAt > a.startedAt ? b : a));
+  const research = found.find((m) => m.verb === 'research');
   return {
     provider: newest.provider,
     model: named.length ? newest.model : null,
     scratch: Boolean(newest.scratch),
     isolated: Boolean(newest.isolated),
-    web: found.some((m) => m.verb === 'research'),
+    web: Boolean(research),
+    researchFolder: (research && research.workspace) || null,
     runDirs,
   };
 }
@@ -1089,6 +1099,17 @@ function repoTop(dir) {
 }
 
 /**
+ * True when `dir` is the user's home folder or a folder above it. Real paths are compared, because
+ * git resolves symlinks and the others do not. Throws when either path cannot be resolved, because
+ * the callers need opposite answers then: wideTop() reads less, and invoke() still runs.
+ */
+function holdsHome(dir) {
+  const toHome = relative(realpathSync.native(dir), realpathSync.native(homedir()));
+  // On Windows the path to another drive is absolute, and a folder there is not above home.
+  return toHome !== '..' && !toHome.startsWith(`..${sep}`) && !isAbsolute(toHome);
+}
+
+/**
  * The top of the workspace's repository, as a list for `alsoRead`, when a run that starts below it
  * may read all of it. A review needs that, because its diff covers the whole repository. Empty in
  * two cases where reading more is not worth the risk:
@@ -1098,17 +1119,15 @@ function repoTop(dir) {
  *   git, and a run started anywhere below would be given all of it.
  *
  * It asks git about the workspace, never about `repo`: for a PR review that is the PR's copy, and
- * the user's own checkout must stay out of reach. Real paths are compared, because git resolves
- * symlinks and the others do not. A path that cannot be resolved means no widening, not a failed run.
+ * the user's own checkout must stay out of reach. A path that cannot be resolved means no widening,
+ * not a failed run.
  */
 function wideTop(workspace, web) {
   if (web) return [];
   try {
     const top = repoTop(workspace);
-    const [realTop, realStart, realHome] = [top, workspace, homedir()].map((p) => realpathSync.native(p));
-    const toHome = relative(realTop, realHome);
-    const holdsHome = toHome !== '..' && !toHome.startsWith(`..${sep}`);
-    return realTop === realStart || holdsHome ? [] : [top];
+    const [realTop, realStart] = [top, workspace].map((p) => realpathSync.native(p));
+    return holdsHome(top) || realTop === realStart ? [] : [top];
   } catch {
     return [];
   }
@@ -1898,6 +1917,22 @@ async function invoke({
     const bad = p.validateModel(model);
     if (bad) fail(bad);
   }
+  // Text hidden in a file could talk a run that has the web into sending out what it read. wideTop()
+  // only stops such a run from getting more than its start folder, which is no help when that folder
+  // already is the home folder.
+  if (web && p.confinesReads) {
+    let atHome = false;
+    try {
+      atHome = holdsHome(ws);
+    } catch {
+      // A home folder that does not exist holds nothing to read.
+    }
+    if (atHome) {
+      fail(
+        `${ws} is your home folder or a folder above it. Research can use the web, so it will not read your whole home folder. Start it in the project's own folder, or add --scratch if the question is not about a project.`,
+      );
+    }
+  }
   if (!whichBin(p.bin)) {
     fail(`${p.bin} not found on PATH`, { installHint: p.installHint, thenRun: p.loginHint });
   }
@@ -2177,15 +2212,20 @@ async function invoke({
     // Name the root that moved. "Inspect `git status`" was the only advice given, and it is the
     // wrong advice when the write landed in a throwaway workspace: that directory is deleted on
     // the way out, so there is nothing to inspect, and the repository is clean.
+    // On a resume the second folder is the one a research run read. That is the user's own, so it is
+    // still there to inspect.
+    const second = resume ? 'research folder' : 'throwaway workspace';
     const moved =
       repoChanged && wsChanged
-        ? `Both the repository at ${repo} and the throwaway workspace at ${ws} changed during this run.`
+        ? `Both the repository at ${repo} and the ${second} at ${ws} changed during this run.`
         : repoChanged
           ? `The repository at ${repo} changed during this run.`
-          : `The throwaway workspace at ${ws} changed during this run, and the repository at ${repo} did not.`;
+          : `The ${second} at ${ws} changed during this run, and the repository at ${repo} did not.`;
     const next = repoChanged
       ? 'Inspect `git status` in the repository before trusting this output.'
-      : 'That workspace is deleted when the run ends, so there is nothing left to inspect. Your code was not touched, but the model wrote where it was told it could not, so treat the answer as untrusted and check the provider is still read-only.';
+      : resume
+        ? 'Inspect `git status` in that folder before trusting this output.'
+        : 'That workspace is deleted when the run ends, so there is nothing left to inspect. Your code was not touched, but the model wrote where it was told it could not, so treat the answer as untrusted and check the provider is still read-only.';
     out.changedRoots = changedRoots;
     out.guardViolation = `${moved} A read-only advisor must not write. ${next}`;
   }
@@ -2673,14 +2713,27 @@ async function main() {
         `no run found for session "${session}"; resume only works from the state directory that started it or the run was pruned (keepRuns)`,
       );
     }
-    // The throwaway workspace was deleted when the research run ended, and resume passes no
-    // workspace, so `ws` would fall back to the repository - the code --scratch existed to keep
-    // the model away from. `resume --scratch` is not the answer either: resume never reads that
-    // flag, so it would silently do the same thing.
+    // The throwaway workspace was deleted when the research run ended, so a follow-up could only run
+    // in the repository - the code --scratch existed to keep the model away from. `resume --scratch`
+    // is not the answer either: resume never reads that flag, so it would silently do the same thing.
     if (origin.scratch) {
       fail(
         'cannot resume a scratch run; its workspace was deleted and a resume would run in the repository. Start a fresh research --scratch run instead.',
       );
+    }
+    // A follow-up to research keeps the web, so it must not read more than the research did. The
+    // current folder may hold more, so it is never the fallback here.
+    let workspace;
+    if (origin.web && PROVIDERS[origin.provider].confinesReads) {
+      workspace = origin.researchFolder;
+      if (!workspace) {
+        fail('this session does not say which folder its research run read, so it cannot be resumed. Start a fresh research run instead.');
+      }
+      if (!isRepo(workspace)) {
+        fail(
+          `this session's research run read ${workspace}, and that folder is gone or no longer inside a git repository. A follow-up can use the web, so it will not run in another folder. Start a fresh research run instead.`,
+        );
+      }
     }
     // Never a model from config: a resumed session keeps the model it started with, so defaulting
     // here would silently answer a review follow-up with the consult model.
@@ -2701,6 +2754,7 @@ async function main() {
       cfg,
       verb: 'resume',
       repo,
+      workspace,
       provider: origin.provider,
       model,
       packetBody: `${message}\n`,

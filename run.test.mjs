@@ -254,6 +254,7 @@ function claudeStub({
   offered = null,
   authReply = '',
   abortExit = 0,
+  cwdLog = '',
 } = {}) {
   const sid = '"session_id":"claude-sess-1"';
   const assistant = (id, from, block, output) =>
@@ -319,6 +320,7 @@ function claudeStub({
     '  exit 0 ;;',
     'esac',
     argvLog ? `printf '[%s]' "$@" >> "${argvLog}"; echo >> "${argvLog}"` : '',
+    cwdLog ? `pwd -P >> "${cwdLog}"` : '',
     envLog
       ? `echo "\${CLAUDE_CODE_EFFORT_LEVEL-unset} \${EXTERNAL_ADVISOR_RUN-unset}" >> "${envLog}"`
       : '',
@@ -2867,6 +2869,73 @@ describe('claude provider', () => {
     assert.deepEqual(addDirs(readFileSync(log, 'utf8')), [out.runDir, top]);
   });
 
+  it('refuses research started in the home folder or a folder above it', () => {
+    // Not widening was no help here: the start folder already held keys and mail, and the run has the
+    // web. A refused run must leave no folder, because one without a meta.json is never cleaned up right.
+    for (const below of ['', 'users/me', '..me']) {
+      const log = join(tmp('argv'), 'argv.log');
+      const { home, repo, bin } = setup('claudehomeresearch', { argvLog: log });
+      // Spelled through the temp folder's symlink on macOS, so a text compare would miss it.
+      const HOME = join(repo, below);
+      mkdirSync(HOME, { recursive: true });
+
+      const out = runCli(['research', '--repo', repo, '--question', 'q?'], { home, bin, env: { HOME } });
+
+      assert.equal(out.ok, false, `HOME at "${below}" was not refused`);
+      assert.match(out.error, /home folder.*--scratch/);
+      assert.equal(existsSync(log), false, 'no model turn may start');
+      assert.equal(existsSync(join(home, 'runs')), false, 'no run folder may be left');
+    }
+  });
+
+  it('still runs a consult started in the home folder', () => {
+    // It has no web, so there is no way out for what it reads.
+    const { home, repo, bin } = setup('claudehomeconsult');
+
+    const out = consult(repo, { home, bin, env: { HOME: repo } });
+
+    assert.equal(out.ok, true, out.error);
+  });
+
+  it('still runs a scratch research started in the home folder', () => {
+    // The refusal tells the user to use --scratch, which reads only an empty folder.
+    const { home, repo, bin } = setup('claudehomescratch');
+
+    const out = runCli(['research', '--scratch', '--repo', repo, '--question', 'q?'], { home, bin, env: { HOME: repo } });
+
+    assert.equal(out.ok, true, out.error);
+  });
+
+  it('still runs research in a project inside the home folder', () => {
+    // That is where most projects are.
+    const { home, repo, bin } = setup('claudeprojectinhome');
+
+    const out = runCli(['research', '--repo', repo, '--question', 'q?'], { home, bin, env: { HOME: dirname(repo) } });
+
+    assert.equal(out.ok, true, out.error);
+  });
+
+  it('still runs research when the home folder does not exist', () => {
+    // Nothing can be read from it, and failing to resolve it must not crash the run.
+    const { home, repo, bin } = setup('claudenohome');
+
+    const out = runCli(['research', '--repo', repo, '--question', 'q?'], { home, bin, env: { HOME: join(repo, 'gone') } });
+
+    assert.equal(out.ok, true, out.error);
+  });
+
+  it('still lets another provider research in the home folder', () => {
+    // Those CLIs are not limited to their start folder, so refusing it would protect nothing.
+    const home = tmp('home');
+    writeConfig(home, { models: { research: 'codex/gpt-5.6-terra:high' } });
+    const repo = reviewRepo('codexhomeresearch');
+    const bin = stubBin({ codex: codexStub() });
+
+    const out = runCli(['research', '--repo', repo, '--question', 'q?'], { home, bin, env: { HOME: repo } });
+
+    assert.equal(out.ok, true, out.error);
+  });
+
   it('runs in a repository whose folder name ends in a space', () => {
     // Trimming git's answer cut the space off too. The path then did not exist, and the run died on
     // it after making a run folder, so that folder never got a meta.json.
@@ -3699,6 +3768,117 @@ describe('claude resume', () => {
     assert.equal(out.ok, true, out.error);
     const lines = readFileSync(log, 'utf8').trim().split('\n');
     assert.deepEqual(lines.map(toolFlags), [WEB_TOOLS, WEB_TOOLS, FILE_TOOLS]);
+  });
+
+  it('runs a follow-up to research in the folder the research read', () => {
+    // It keeps the web, so running it in the current folder gave a research started in packages/api
+    // the whole repository as soon as the follow-up came from the top.
+    const home = tmp('home');
+    writeConfig(home, CLAUDE);
+    const { sub, top } = subfolder(reviewRepo('claudefollowfolder'));
+    const log = join(tmp('argv'), 'argv.log');
+    const cwdLog = join(tmp('cwd'), 'cwd.log');
+    const bin = stubBin({ claude: claudeStub({ argvLog: log, cwdLog }) });
+
+    const first = runCli(['research', '--repo', sub, '--question', 'q?'], { home, bin });
+    assert.equal(first.ok, true, first.error);
+    const out = runCli(['resume', '--repo', top, '--session', 'claude-sess-1', '--message', 'why?'], { home, bin });
+
+    assert.equal(out.ok, true, out.error);
+    const realSub = join(top, 'packages', 'api');
+    assert.deepEqual(readFileSync(cwdLog, 'utf8').trim().split('\n'), [realSub, realSub]);
+    const last = readFileSync(log, 'utf8').trim().split('\n').pop();
+    assert.equal(toolFlags(last), WEB_TOOLS);
+    assert.deepEqual(addDirs(last), [out.runDir, first.runDir]);
+    const meta = JSON.parse(readFileSync(join(out.runDir, 'meta.json'), 'utf8'));
+    assert.equal(meta.repo, top, 'the history and the write guard stay with the current folder');
+  });
+
+  it('never falls back to the current folder when the research folder cannot be used', () => {
+    // That would hand the web-enabled follow-up a folder the research never had.
+    const cases = {
+      'the folder is gone': (dir) => rmSync(dir, { recursive: true }),
+      'the folder left its repository': (dir) => rmSync(join(dir, '.git'), { recursive: true }),
+      'no folder was saved': (dir, run) => {
+        const path = join(run.runDir, 'meta.json');
+        writeFileSync(path, JSON.stringify({ ...JSON.parse(readFileSync(path, 'utf8')), workspace: undefined }));
+      },
+    };
+    for (const [name, spoil] of Object.entries(cases)) {
+      const home = tmp('home');
+      writeConfig(home, CLAUDE);
+      const read = reviewRepo('clauderesearched');
+      const log = join(tmp('argv'), 'argv.log');
+      const bin = stubBin({ claude: claudeStub({ argvLog: log }) });
+      const first = runCli(['research', '--repo', read, '--question', 'q?'], { home, bin });
+      assert.equal(first.ok, true, first.error);
+      spoil(read, first);
+
+      const out = runCli(
+        ['resume', '--repo', reviewRepo('claudecurrent'), '--session', 'claude-sess-1', '--message', 'why?'],
+        { home, bin },
+      );
+
+      assert.equal(out.ok, false, name);
+      assert.match(out.error, /fresh `?research`? run/, name);
+      if (name !== 'no folder was saved') assert.ok(out.error.includes(read), out.error);
+      assert.equal(readFileSync(log, 'utf8').trim().split('\n').length, 1, `${name}: a model turn was started`);
+    }
+  });
+
+  it('still runs a follow-up to a consult in the current folder', () => {
+    // It has no web, and the user may have moved to the code they now ask about.
+    const home = tmp('home');
+    writeConfig(home, { models: { consult: 'claude/claude-haiku-5-5' } });
+    const { sub, top } = subfolder(reviewRepo('claudeconsultfollow'));
+    const cwdLog = join(tmp('cwd'), 'cwd.log');
+    const bin = stubBin({ claude: claudeStub({ cwdLog }) });
+    const packet = join(tmp('packet'), 'q.md');
+    writeFileSync(packet, 'question\n');
+
+    const first = runCli(['consult', '--repo', sub, '--packet', packet], { home, bin });
+    assert.equal(first.ok, true, first.error);
+    const out = runCli(['resume', '--repo', top, '--session', 'claude-sess-1', '--message', 'why?'], { home, bin });
+
+    assert.equal(out.ok, true, out.error);
+    assert.deepEqual(readFileSync(cwdLog, 'utf8').trim().split('\n'), [join(top, 'packages', 'api'), top]);
+  });
+
+  it("still runs another provider's research follow-up in the current folder", () => {
+    // The start folder does not limit what those CLIs read, so moving the run would only surprise.
+    const home = tmp('home');
+    writeConfig(home, { models: { research: 'cursor/m1' } });
+    const { sub, top } = subfolder(reviewRepo('cursorresearchfollow'));
+    const log = join(tmp('argv'), 'argv.log');
+    const bin = stubBin({ 'cursor-agent': cursorStub({ argvLog: log }) });
+
+    const first = runCli(['research', '--repo', sub, '--question', 'q?'], { home, bin });
+    assert.equal(first.ok, true, first.error);
+    const out = runCli(['resume', '--repo', top, '--session', first.sessionId, '--message', 'why?'], { home, bin });
+
+    assert.equal(out.ok, true, out.error);
+    assert.equal(readFileSync(log, 'utf8').trim().split('\n').pop().match(/--workspace (\S+)/)[1], top);
+  });
+
+  it("does not call a research follow-up's folder throwaway when it was written to", () => {
+    // Any second folder used to be a throwaway one, so the message said it was already deleted and
+    // the user's code was safe. Here it is the user's own folder.
+    const home = tmp('home');
+    writeConfig(home, CLAUDE);
+    const read = reviewRepo('claudewrittenfolder');
+    const bin = stubBin({ claude: claudeStub() });
+    const writing = stubBin({ claude: `case " $* " in *" --resume "*) echo x > ./from-the-model.txt ;; esac\n${claudeStub()}` });
+    const first = runCli(['research', '--repo', read, '--question', 'q?'], { home, bin });
+    assert.equal(first.ok, true, first.error);
+
+    const out = runCli(
+      ['resume', '--repo', reviewRepo('claudeuntouched'), '--session', 'claude-sess-1', '--message', 'why?'],
+      { home, bin: writing },
+    );
+
+    assert.deepEqual(out.changedRoots, [read]);
+    assert.doesNotMatch(out.guardViolation, /throwaway|deleted|not touched/);
+    assert.match(out.guardViolation, /git status/);
   });
 
   it('still sends no model on a resume for the other providers', () => {

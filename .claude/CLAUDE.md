@@ -19,7 +19,7 @@ duplicate either here.
 No build, no lint, no dependencies. The runner is stdlib-only Node (ESM, `.mjs`).
 
 ```bash
-node --test run.test.mjs                                         # full suite (~70s, 168 tests)
+node --test run.test.mjs                                         # full suite (~70s, 179 tests)
 node --test --test-name-pattern "write guard" run.test.mjs       # one describe/it by name
 node run.mjs doctor                                              # health check: binary, auth, live model list, resolved paths
 claude plugin validate . --strict                                # manifest check
@@ -121,10 +121,16 @@ records which:
   plus the web is the mix to avoid. (Once the `research` run is pruned, its follow-up loses the web and
   may get the top, so it still never has both.) The other is a top that is the user's home folder or
   above it.
+  Two more rules keep a run with the web small, both tied to `confinesReads`. `invoke()` refuses it when
+  its start folder is the home folder or above it. A follow-up to `research` runs in the folder the
+  `research` run read, not in the current one, and is refused when that folder is gone or no longer in a
+  git repository. That folder is the one path taken from `meta.json`.
   The top is asked of the workspace, never of `repo`, so a PR review never reaches the user's
   checkout. Its follow-up does: `resume` runs in the checkout, not in the PR's copy. The run folders
   come from where each run was found, never from a path in `meta.json`. Never use plan mode here: it
   answered a haiku run with sonnet while the `init` event still said haiku.
+  Hooks set by a company admin (managed settings) still run: `claude --help` says so under
+  `--safe-mode`. That was read there, not measured.
 
 Codex's resume path is the one mechanic worth knowing: `codex exec resume` accepts no `-s`, so the
 sandbox rides on `-c sandbox_mode="read-only"` there. That is re-sent even though the guard was
@@ -157,7 +163,7 @@ auth probe unless the entry defines `auth`), and `parse`, plus `webAccess` (`ful
 and `webNote`, the measured web reach that only `doctorReport` surfaces, for `references/setup.md`
 step 5 to read when a model is picked. claude's `webNote` also states which jobs get the web. No run
 path checks them, so a one-off `research --model cursor/<id>` gets no `restricted` warning anywhere.
-Ten are optional:
+Eleven are optional:
 
 - `watch(event, state)` — reads one line of a streaming output format and returns `{sessionId,
   toolCall, modelCallId, usage, text, model, keep}`. `state` is a scratch object that lives for one run.
@@ -219,6 +225,10 @@ Ten are optional:
   decides whether the run worked, whatever the exit code. claude has the flag: whether it keeps
   the effort on its own was not measured, and `otherModels` is only checked on a run that asked for a
   model.
+- `confinesReads` — a flag, not a function. It says the CLI can read only its workspace and the folders
+  it is given. Only then does the start folder decide what a run with the web could send out, so the two
+  rules for such runs (home folder refused, `research` follow-ups stay in their folder) apply only to a
+  provider with it. claude has it.
 - `verifySession(requested, returned)`
 - `warnings(run)`
 
@@ -226,8 +236,9 @@ Ten are optional:
 and `invoke()` reads nothing else, so adding a CLI (gemini, say) touches no run, guard or
 persistence logic. `buildArgs` must produce a read-only invocation. codex was added exactly that
 way: its whole diff is one `PROVIDERS` entry plus two optional hooks. claude needed a little more
-shared code: stdin for its model list, the `otherModels` check, the model lookup on resume and the
-prompt swap. The `:<effort>` suffix a codex model id may carry is parsed by `splitCodexEffort()`,
+shared code: stdin for its model list, the `otherModels` check, the model lookup on resume, the
+`confinesReads` rules and the prompt swap. The `:<effort>` suffix a codex model id may carry is parsed
+by `splitCodexEffort()`,
 the one helper behind both codex's `validateModel` and its `buildArgs`. `splitClaudeEffort()` does
 the same job for claude, and also refuses any id that does not start with `claude-`. `splitModel()`
 still passes a colon straight through, and `configErrors()` reaches the suffix only through
